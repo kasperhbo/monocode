@@ -1,6 +1,6 @@
 # Bitbucket Cloud support
 
-Spec and tickets, 26 December 2026. Nothing here is built yet.
+Spec, 26 December 2026. Nothing here is built yet.
 
 ## Goal
 
@@ -50,175 +50,20 @@ requests.
 
 ## Tickets
 
-Tickets 1 to 5 complete #756. Tickets 6 and 7 go beyond it and are optional.
-Ticket 1 comes first, and ticket 4 also needs ticket 3.
+The work is tracked in [issue 8](https://github.com/kasperhbo/monocode/issues/8).
+Each ticket below has its own steps and checks. Tickets 1 to 5 complete #756,
+and 6 and 7 go beyond it. All of them need ticket 1 except ticket 3, and ticket
+4 also needs ticket 3.
 
-### 1. Bring in the Bitbucket connector from PR #828
-
-**Why:** it already covers most of #756, with tests.
-
-**What**
-
-- Merge `1c9a5fc5` (`git fetch upstream pull/828/head`) into the feature branch.
-- Fix two `needless_bool` Clippy errors that Rust 1.100 reports:
-  `src-tauri/src/link_preview.rs:229` and, on Windows,
-  `crates/monocode-core/src/provider.rs:226`. Every failed check on the pull
-  request stops at one of them, and so does `main`.
-- Add Bitbucket to the Settings search in
-  `crates/monocode-gpui/src/settings/model.rs`.
-- Correct `docs/bitbucket.md`. It says merge checks are not available through
-  the API, but they are.
-
-**Done when**
-
-- `npm run check` and `npm run native:check` pass on current stable Rust.
-- With a token that has only the scopes above, the native app connects, lists
-  the open pull requests of a local checkout, shows a diff and builds, expands a
-  pipeline build to its steps, and posts a comment in a test repository.
-- Disconnect deletes the saved credentials.
-- Searching Settings for "bitbucket" finds the connection.
-
-### 2. Bug: reviewers and approvals are missing
-
-**Why:** Bitbucket leaves `reviewers` and `participants` out of pull request
-lists unless they are requested. #828 does not request them, so every pull
-request says "Unassigned" and none says "Review requested". Its tests pass
-because their sample data includes both fields.
-
-**What**
-
-- Add `fields=+values.reviewers,+values.participants` (with `+` URL-encoded) to
-  the list request in `crates/monocode-core/src/inbox/bitbucket.rs` and
-  `src-tauri/src/bitbucket.rs`.
-- Show "Review requested" only until you approve or request changes.
-- Derive the approval label from the reviewers, in this order: one requested
-  changes, "Changes requested"; all approved, "Approved"; some approved,
-  "1 of 2 approved"; none approved, "Review required"; no reviewers, no label.
-  #828 says "Approved" after the first approval. The Tauri app hides labels it
-  does not know, so add the partial one to `githubReviewDecisionLabel`.
-- Say "No reviewers" instead of "Unassigned" on Bitbucket pull requests.
-
-**Done when**
-
-- A test checks that the list request asks for both fields.
-- Tests cover each approval label and the "Review requested" rule.
-
-### 3. Bug: linked Bitbucket pull requests are polled as GitHub
-
-**Why:** starting work from an Inbox item links the session to it, but the link
-does not record the provider. The activity poller accepts any `owner/name`, so
-it asks GitHub about the repository with the same name. That sends private
-repository names to GitHub and can show activity from an unrelated pull request.
-GitLab projects with a two-part path have this bug today.
-
-**What**
-
-- In `canonical()` in
-  `crates/monocode-gpui/src/notifications/github_activity.rs`, accept a link
-  only if its `url` is on `github.com` or is empty.
-
-**Done when**
-
-- A test shows that GitHub links are polled and that Bitbucket and GitLab links
-  are not.
-- A linked Bitbucket pull request still shows its badge and opens in the
-  browser.
-
-### 4. Show the Bitbucket pull request for the current branch
-
-**Why:** this is the first request in #756, and #828 does not cover it.
-
-**What**
-
-- Make `scm::pr_status` ask Bitbucket when the remote MonoCode pushes to is on
-  `bitbucket.org`. The Changes panel, the phone's project view and "this PR" in
-  a first message all use this function.
-- Pass it the data directory, where the credentials are stored.
-- Look the pull request up with
-  `q=source.branch.name="<branch>" AND source.repository.full_name="<workspace>/<repo>"`
-  across all four states. Take the open one, or else the newest, as for GitHub.
-  Escape `"` in branch names, because Bitbucket rejects the query otherwise.
-- Let `parse_github_work_item` also accept
-  `https://bitbucket.org/<workspace>/<repo>/pull-requests/<number>`. Pasted
-  links, the link dialog and "this PR" then link the session.
-
-**Done when**
-
-- On a branch with an open pull request, the Changes panel and the phone show
-  "View PR #n", which opens it on Bitbucket.
-- A merged or declined pull request does not count as open, and one from a fork
-  with the same branch name is ignored.
-- A checkout whose `origin` is on GitHub behaves as before.
-- When Bitbucket is not connected or not reachable, no pull request is shown and
-  no error appears.
-- Pasting a Bitbucket pull request link in a first message links the session.
-
-### 5. Stay within Bitbucket's request limit
-
-**Why:** Bitbucket allows a user 1,000 repository requests per rolling hour,
-across all their tools and tokens. With #828, an open Builds tab makes 5
-requests every 30 seconds (600 an hour), each expanded build adds 240 an hour,
-and each repository adds 30. One expanded build and six repositories go over the
-limit. Bitbucket does not tell API token users how many requests are left.
-
-**What**
-
-- Read the pull request once per refresh instead of three times. The builds can
-  come from `/pullrequests/<id>/statuses`, which needs no separate read.
-- Read steps directly with `/pipelines/<build number>/steps/`. This works but is
-  not documented, so keep the lookup by UUID as a fallback.
-- Stop refreshing the steps of a finished build.
-- For status 429, say that Bitbucket's hourly request limit is reached and frees
-  up within the hour.
-
-**Done when**
-
-- A test counts at most 3 requests per refresh with the Builds tab open, plus 1
-  for each expanded build that is still running.
-- Status 429 shows the new message.
-
-With 10 repositories and one running build expanded, that is 780 requests an
-hour.
-
-### 6. Optional: create a Bitbucket pull request from the Changes panel
-
-**Why:** the panel shows "Create PR" for any remote. On Bitbucket it runs `gh`
-and ends in an error, today as well.
-
-**What**
-
-- For a Bitbucket remote, let `scm::pr_create` send the generated title and
-  description to `POST /repositories/<workspace>/<repo>/pullrequests` and return
-  the new pull request's URL. The desktop and the phone share this function.
-
-**Done when**
-
-- "Create PR" on a pushed Bitbucket branch creates the pull request and opens
-  it.
-- Bitbucket's own error text is shown when it refuses.
-
-### 7. Optional: merge, decline and draft from the Inbox
-
-**Why:** GitHub pull requests have these actions. #756 does not ask for them.
-
-**What**
-
-- Route Bitbucket through `Service::action` in
-  `crates/monocode-core/src/inbox.rs`, which always calls GitHub now.
-- Offer the merge strategies the target branch allows, with its default
-  selected: `merge_strategies` and `default_merge_strategy`, which must be
-  requested through `fields`.
-- Before a merge, show the checks from
-  `/pullrequests/<id>/mergeability/checks` that block it.
-- Handle a merge that Bitbucket queues (status 202) by polling its task.
-- Map "Close" to decline. Bitbucket cannot reopen a declined pull request, so
-  hide "Reopen" and drop "You can reopen it later" from the dialog.
-
-**Done when**
-
-- Each action works in a test repository, including a merge that is blocked and
-  one that is queued.
-- GitHub actions behave as before.
+| Ticket | Result |
+| --- | --- |
+| [1. Connector from PR #828](https://github.com/kasperhbo/monocode/issues/1) | Bitbucket pull requests in the Inbox, with diffs, comments and builds |
+| [2. Reviewers and approvals](https://github.com/kasperhbo/monocode/issues/2) | Reviewers, "Review requested" and "1 of 2 approved" are shown |
+| [3. Links polled as GitHub](https://github.com/kasperhbo/monocode/issues/3) | A linked Bitbucket pull request no longer triggers GitHub requests |
+| [4. Current branch](https://github.com/kasperhbo/monocode/issues/4) | The Changes panel and the phone show the branch's pull request |
+| [5. Request limit](https://github.com/kasperhbo/monocode/issues/5) | An open Inbox with 10 repositories stays under Bitbucket's 1,000 requests an hour |
+| [6. Create](https://github.com/kasperhbo/monocode/issues/6) | "Create PR" works for Bitbucket branches |
+| [7. Merge, decline, draft](https://github.com/kasperhbo/monocode/issues/7) | The Inbox has the same actions as for GitHub, except reopening |
 
 ## Not planned
 
