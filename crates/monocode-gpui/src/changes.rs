@@ -216,6 +216,8 @@ pub(crate) struct Changes {
     cwd: String,
     enabled: bool,
     pub(crate) text_provider: Kind,
+    /// Where the Bitbucket sign-in is stored.
+    pub(crate) data_dir: Option<PathBuf>,
     message: Entity<Input>,
     amend: Option<(Option<String>, Option<String>)>,
     busy: Option<String>,
@@ -254,6 +256,7 @@ impl Changes {
             cwd: String::new(),
             enabled: false,
             text_provider: Kind::Claude,
+            data_dir: None,
             message,
             amend: None,
             busy: None,
@@ -347,9 +350,10 @@ impl Changes {
             return;
         }
         let path = PathBuf::from(&self.cwd);
+        let data_dir = self.data_dir.clone();
         let work = cx
             .background_executor()
-            .spawn(async move { scm::pr_status(&path) });
+            .spawn(async move { scm::pr_status(&path, data_dir.as_deref(), false) });
         cx.spawn(async move |this, cx| {
             let pr = work.await.ok().flatten();
             let _ = this.update(cx, |this, cx| {

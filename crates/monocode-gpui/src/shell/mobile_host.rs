@@ -753,6 +753,7 @@ impl Shell {
                 Err(error) => return request.reply(Err(error)),
             };
         let method = request.method.clone();
+        let store = self.store.clone();
         let work = cx.background_executor().spawn(async move {
             let cwd = PathBuf::from(cwd);
             let worktree = params["worktreePath"].as_str();
@@ -768,7 +769,10 @@ impl Shell {
                     &project::resolve_root(&cwd, worktree)?,
                     params["query"].as_str().unwrap_or_default(),
                 ),
-                "project.git" => project::git(&project::resolve_root(&cwd, worktree)?),
+                "project.git" => {
+                    let data_dir = locked(&store)?.data_dir().map(Path::to_path_buf);
+                    project::git(&project::resolve_root(&cwd, worktree)?, data_dir.as_deref())
+                }
                 _ => Err("Unsupported mobile operation".into()),
             }
         });

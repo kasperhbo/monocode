@@ -857,6 +857,49 @@ fn parse_gh_pr_list_prefers_open() {
 }
 
 #[test]
+fn bitbucket_is_asked_only_when_the_branch_is_pushed_there() {
+    let tmp = tmp();
+    let root = tmp.path();
+    assert!(init_git_commit(root, &[("a.txt", "a")]));
+    assert!(git(root, &["checkout", "-b", "topic"]));
+    let target = || bitbucket_push_target(root);
+    assert_eq!(target(), None, "no remote");
+
+    let (github, bitbucket) = (
+        "git@github.com:acme/app.git",
+        "https://me@bitbucket.org/ws/app.git",
+    );
+    let found = Some(("ws/app".to_string(), "topic".to_string()));
+    assert!(git(root, &["remote", "add", "backup", bitbucket]));
+    assert!(git(root, &["remote", "add", "origin", github]));
+    assert_eq!(target(), None, "origin on GitHub");
+
+    // Tracking the other remote makes `git push` go there.
+    assert!(git(
+        root,
+        &["update-ref", "refs/remotes/backup/topic", "HEAD"]
+    ));
+    assert!(git(root, &["branch", "--set-upstream-to", "backup/topic"]));
+    assert_eq!(target(), found, "upstream on Bitbucket");
+    assert!(git(root, &["config", "remote.pushDefault", "origin"]));
+    assert_eq!(target(), None, "pushDefault on GitHub");
+    assert!(git(root, &["config", "--unset", "remote.pushDefault"]));
+    assert!(git(root, &["branch", "--unset-upstream"]));
+
+    let push_url = ["remote", "set-url", "--add", "--push", "origin"];
+    assert!(git(root, &[&push_url[..], &[bitbucket]].concat()));
+    assert!(git(root, &[&push_url[..], &[github]].concat()));
+    assert_eq!(target(), None, "GitHub mirrored to Bitbucket");
+
+    assert!(git(root, &["remote", "remove", "origin"]));
+    assert!(git(root, &["remote", "add", "origin", bitbucket]));
+    assert!(git(root, &["remote", "set-url", "backup", github]));
+    assert_eq!(target(), found, "origin on Bitbucket");
+    assert!(git(root, &["checkout", "--detach"]));
+    assert_eq!(target(), None, "no branch");
+}
+
+#[test]
 fn pr_head_filter_qualifies_branch_with_repo_owner() {
     assert_eq!(
         github_pr_head_filter("acme/widget", "feature/x").as_deref(),

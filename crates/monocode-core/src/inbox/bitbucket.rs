@@ -1,13 +1,17 @@
 //! Native Bitbucket Cloud adapter; preserves the original provider contract and credential format.
+use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+use crate::scm::Pr;
 
 const API_BASE: &str = "https://api.bitbucket.org/2.0";
 const BITBUCKET_HOST: &str = "bitbucket.org";
@@ -19,6 +23,7 @@ const MAX_PR_PAGE: u32 = 50;
 const MAX_LISTED_ROWS: usize = 500;
 /// Bounds pagination even when pages are empty and `next` loops back.
 const MAX_PAGES: usize = 50;
+const ALL_STATES: &str = "&state=OPEN&state=MERGED&state=DECLINED&state=SUPERSEDED";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
 const USER_AGENT: &str = "MonoCode";
@@ -354,11 +359,7 @@ fn bitbucket_list_work_items_for(
         return Err("Reconnect Bitbucket in Settings".into());
     }
     let repo_path = repo_path(repo);
-    let states = if all {
-        "&state=OPEN&state=MERGED&state=DECLINED&state=SUPERSEDED"
-    } else {
-        "&state=OPEN"
-    };
+    let states = if all { ALL_STATES } else { "&state=OPEN" };
     // Lists leave out reviewers and participants unless asked; `next` links keep `fields`.
     let mut path = format!(
         "/repositories/{repo_path}/pullrequests?sort=-updated_on&pagelen={page_size}{states}\
@@ -377,6 +378,65 @@ fn bitbucket_list_work_items_for(
         repo,
         assigned_to_me.then_some(account_id),
     )
+}
+
+/// Phones ask for the branch's pull request every 10 seconds.
+const BRANCH_PR_TTL: Duration = Duration::from_secs(60);
+type BranchPrs = HashMap<(PathBuf, String, String), (Instant, Option<Pr>)>;
+static BRANCH_PRS: LazyLock<Mutex<BranchPrs>> = LazyLock::new(Default::default);
+
+/// The pull request for `branch` of `repo`: the open one, or else the newest.
+/// None when Bitbucket is not connected or does not answer. A failure is kept
+/// like an answer, so polling does not press on against the request limit.
+pub(crate) fn branch_pr(app: &Path, repo: &str, branch: &str, polled: bool) -> Option<Pr> {
+    let config = read_config(app).ok()??;
+    let key = (app.to_path_buf(), repo.to_string(), branch.to_string());
+    if polled {
+        let recent = BRANCH_PRS.lock().ok()?.get(&key).cloned();
+        if let Some((_, pr)) = recent.filter(|(at, _)| at.elapsed() < BRANCH_PR_TTL) {
+            return pr;
+        }
+    }
+    let pr = branch_pr_for(&config, repo, branch).ok().flatten();
+    let mut recent = BRANCH_PRS.lock().ok()?;
+    recent.retain(|_, (at, _)| at.elapsed() < BRANCH_PR_TTL);
+    recent.insert(key, (Instant::now(), pr.clone()));
+    pr
+}
+
+fn branch_pr_for(config: &BitbucketConfig, repo: &str, branch: &str) -> Result<Option<Pr>, String> {
+    // An unescaped quote ends the string, and Bitbucket answers 400.
+    let branch = branch.replace('\\', r"\\").replace('"', r#"\""#);
+    // `=` minds case, which a remote URL need not match. `~` does not, but also
+    // finds longer names, so the rows are checked below.
+    let query =
+        format!("source.branch.name=\"{branch}\" AND source.repository.full_name~\"{repo}\"");
+    let path = format!(
+        "/repositories/{}/pullrequests?sort=-created_on&pagelen={MAX_PR_PAGE}{ALL_STATES}\
+         &fields=values.id,values.title,values.state,values.links.html.href,\
+         values.source.repository.full_name&q={}",
+        repo_path(repo),
+        encode_component(&query)
+    );
+    let mut value = bitbucket_get(config, &path)?.value;
+    if let Some(rows) = value.get_mut("values").and_then(Value::as_array_mut) {
+        rows.retain(|row| {
+            row.pointer("/source/repository/full_name")
+                .and_then(Value::as_str)
+                .is_some_and(|source| source.eq_ignore_ascii_case(repo))
+        });
+    }
+    let mut prs = parse_pr_list(&value, repo, None)?;
+    let best = prs.iter().position(|pr| pr.state == "open").unwrap_or(0);
+    Ok((best < prs.len()).then(|| {
+        let pr = prs.swap_remove(best);
+        Pr {
+            number: pr.number,
+            title: pr.title,
+            url: pr.url,
+            state: pr.state,
+        }
+    }))
 }
 
 fn bitbucket_work_item_details_for(
@@ -1335,7 +1395,7 @@ fn bitbucket_repo_for(root: &Path) -> Result<String, String> {
 
 /// Accepts `git@bitbucket.org:ws/repo.git`, `https://user@bitbucket.org/ws/repo.git`
 /// and `ssh://git@bitbucket.org/ws/repo.git`.
-fn repo_from_remote(remote: &str) -> Option<String> {
+pub(crate) fn repo_from_remote(remote: &str) -> Option<String> {
     let remote = remote.trim();
     let (authority, path) = if let Some((_, rest)) = remote.split_once("://") {
         let (authority, path) = rest.split_once('/')?;
@@ -1685,7 +1745,7 @@ mod tests {
             for (status, headers, body) in responses {
                 // Lets a canned `next` link point back at this server.
                 let body = body.replace("{BASE}", &base);
-                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
                 let mut stream = loop {
                     match listener.accept() {
                         Ok((stream, _)) => break stream,
@@ -1787,6 +1847,139 @@ mod tests {
         assert!(line.contains("state=OPEN"), "{line}");
         assert!(!line.contains("MERGED"), "{line}");
         assert!(!line.contains("q="), "{line}");
+    }
+
+    fn pr_rows(rows: &[(i64, &str)]) -> Canned {
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|(id, state)| {
+                json!({ "id": id, "title": format!("PR {id}"), "state": state,
+                    "source": { "repository": { "full_name": "Acme/app" } }, "links": { "html": {
+                    "href": format!("https://bitbucket.org/acme/app/pull-requests/{id}") } } })
+            })
+            .collect();
+        ok(json!({ "values": rows }))
+    }
+
+    #[test]
+    fn branch_pull_request_is_the_open_one_or_else_the_newest() {
+        for (rows, expected) in [
+            (
+                &[(9, "MERGED"), (8, "DECLINED"), (7, "OPEN")][..],
+                Some((7, "open")),
+            ),
+            (&[(9, "MERGED"), (8, "DECLINED")], Some((9, "merged"))),
+            (&[(9, "DECLINED"), (8, "MERGED")], Some((9, "closed"))),
+            (&[(9, "SUPERSEDED")], Some((9, "closed"))),
+            (&[], None),
+        ] {
+            let (config, server) = serve(vec![pr_rows(rows)]);
+            let pr = branch_pr_for(&config, "acme/app", "topic").unwrap();
+            server.join().unwrap();
+            let found = pr.as_ref().map(|pr| (pr.number, pr.state.as_str()));
+            assert_eq!(found, expected, "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn branch_query_excludes_forks_and_escapes_the_branch_name() {
+        let fork = json!({ "id": 9, "title": "Fork", "state": "OPEN",
+            "source": { "repository": { "full_name": "acme/app-fork" } } });
+        let (config, server) = serve(vec![ok(json!({ "values": [fork] }))]);
+
+        let pr = branch_pr_for(&config, "acme/app", r#"fix/"a"\b&é"#).unwrap();
+        assert_eq!(pr, None);
+
+        let requests = server.join().unwrap();
+        let target = requests[0].split(' ').nth(1).unwrap();
+        let url = url::Url::parse(&format!("{}{target}", config.api_base)).unwrap();
+        assert_eq!(url.path(), "/repositories/acme/app/pullrequests");
+        let query = |name: &str| -> Vec<String> {
+            url.query_pairs()
+                .filter(|(key, _)| key == name)
+                .map(|(_, value)| value.into())
+                .collect()
+        };
+        assert_eq!(
+            query("q"),
+            [r#"source.branch.name="fix/\"a\"\\b&é" AND source.repository.full_name~"acme/app""#]
+        );
+        assert_eq!(query("sort"), ["-created_on"]);
+        assert_eq!(query("state"), ["OPEN", "MERGED", "DECLINED", "SUPERSEDED"]);
+    }
+
+    /// A checkout on branch `topic` whose origin is on Bitbucket.
+    fn bitbucket_checkout() -> tempfile::TempDir {
+        let checkout = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["symbolic-ref", "HEAD", "refs/heads/topic"],
+            &["remote", "add", "origin", "git@bitbucket.org:acme/app.git"],
+        ] {
+            let mut git = Command::new("git");
+            assert!(git
+                .args(args)
+                .current_dir(checkout.path())
+                .status()
+                .unwrap()
+                .success());
+        }
+        checkout
+    }
+
+    #[test]
+    fn this_pr_in_a_bitbucket_checkout_links_its_pull_request() {
+        let checkout = bitbucket_checkout();
+        let app = tempfile::tempdir().unwrap();
+        let (config, server) = serve(vec![pr_rows(&[(7, "OPEN")])]);
+        write_config(app.path(), &config).unwrap();
+
+        let item = crate::session_groups::resolve_work_item(
+            "review this PR",
+            checkout.path(),
+            Some(app.path()),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert_eq!((item.kind.as_str(), item.repo.as_str()), ("pr", "acme/app"));
+        assert_eq!(item.url, "https://bitbucket.org/acme/app/pull-requests/7");
+    }
+
+    #[test]
+    fn branch_status_is_empty_without_an_answer_from_bitbucket() {
+        let checkout = bitbucket_checkout();
+        let app = tempfile::tempdir().unwrap();
+        let status = crate::scm::pr_status(checkout.path(), Some(app.path()), false);
+        assert_eq!(status, Ok(None), "not connected");
+        let status = || branch_pr(app.path(), "acme/app", "topic", false);
+        for code in [400, 401, 403, 404, 429, 500] {
+            let (config, server) = serve(vec![(code, Vec::new(), "{}".into())]);
+            write_config(app.path(), &config).unwrap();
+            assert_eq!(status(), None, "{code}");
+            assert_eq!(server.join().unwrap().len(), 1);
+        }
+        // Nothing listens there any more.
+        assert_eq!(status(), None, "unreachable");
+    }
+
+    #[test]
+    fn polling_the_branch_status_reuses_a_recent_answer() {
+        let app = tempfile::tempdir().unwrap();
+        let number =
+            |polled| branch_pr(app.path(), "acme/app", "topic", polled).map(|pr| pr.number);
+        let (config, server) = serve(vec![
+            (429, Vec::new(), "{}".into()),
+            pr_rows(&[(7, "OPEN")]),
+        ]);
+        write_config(app.path(), &config).unwrap();
+        assert_eq!((number(true), number(true)), (None, None));
+        assert_eq!((number(false), number(true)), (Some(7), Some(7)));
+        assert_eq!(server.join().unwrap().len(), 2);
+
+        delete_config(app.path()).unwrap();
+        assert_eq!(number(true), None, "disconnected");
     }
 
     #[test]

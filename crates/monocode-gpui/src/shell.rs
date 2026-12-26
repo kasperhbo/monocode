@@ -1817,8 +1817,14 @@ impl Shell {
             self.workspace.changes_view,
         );
         let terminal_tab = self.terminal_in_panel(cx);
+        let data_dir = locked(&self.store)
+            .ok()
+            .and_then(|store| store.data_dir().map(std::path::Path::to_path_buf));
         let panel = cx.new(|cx| {
             let mut panel = RightPanel::new(git, tab, order, window, cx);
+            panel
+                .changes
+                .update(cx, |changes, _| changes.data_dir = data_dir);
             panel.set_terminal_tab(terminal_tab, cx);
             panel
         });

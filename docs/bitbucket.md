@@ -37,6 +37,12 @@ Bitbucket allows
 for your account, shared by all your tools and tokens. When that limit is
 reached, MonoCode says so. It frees up within the hour.
 
+In a project whose current branch is pushed to Bitbucket, the **Changes** panel
+and the phone show the branch's pull request with **View PR**. The phone may be
+up to a minute behind. Mentioning "this PR" in a first message, or pasting a
+Bitbucket pull request link, links the session to it. This does not work in
+projects opened over SSH.
+
 **Needs attention** shows open pull requests where you are a reviewer or the
 author. Bitbucket has no cross-repository to-do feed, so this is answered per
 repository for the projects you have open. A pull request says **Review

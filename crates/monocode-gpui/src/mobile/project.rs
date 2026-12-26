@@ -342,9 +342,9 @@ fn diff_line_json(line: &Line, runs: Option<Runs>) -> Value {
 
 /// What the phone's commit sheet needs to offer what the desktop's Changes
 /// panel would: the remote, how the branch stands, and its open pull request.
-pub(crate) fn git(root: &Path) -> Result<Value, String> {
+pub(crate) fn git(root: &Path, data_dir: Option<&Path>) -> Result<Value, String> {
     let (index, pr) = std::thread::scope(|scope| {
-        let pr = scope.spawn(|| scm::pr_status(root).ok().flatten());
+        let pr = scope.spawn(|| scm::pr_status(root, data_dir, true).ok().flatten());
         let index = scm::diff_index(root);
         (index, pr.join().ok().flatten())
     });
@@ -964,7 +964,7 @@ mod tests {
         assert_eq!(found["results"][0]["name"], "app.rs");
         assert_eq!(search(root, "  ").unwrap()["results"], json!([]));
 
-        let status = git(root).unwrap();
+        let status = git(root, None).unwrap();
         assert_eq!(status["files"], 1);
         assert_eq!(status["remote"], false);
         assert_eq!(status["canGenerate"], true);

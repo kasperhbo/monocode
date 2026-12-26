@@ -98,9 +98,13 @@ impl Conversation {
             let linked = if cfg!(test) {
                 monocode_core::session_groups::parse_github_work_item(&message)
             } else {
+                let data_dir = locked(&store)
+                    .ok()
+                    .and_then(|s| s.data_dir().map(Path::to_path_buf));
                 monocode_core::session_groups::resolve_work_item(
                     &message,
                     Path::new(&cwd),
+                    data_dir.as_deref(),
                     generated.as_ref().and_then(|g| g.work_item.as_ref()),
                 )
             };
@@ -250,6 +254,16 @@ mod tests {
         let saved = locked(&store).unwrap().sessions().unwrap();
         let saved = saved.into_iter().find(|s| s.id == id).unwrap();
         assert_eq!(saved.work_item, Some(linked));
+
+        let view = fresh(cx);
+        view.update(cx, |v, cx| {
+            v.generate_title("see https://bitbucket.org/acme/app/pull-requests/7", cx)
+        });
+        cx.run_until_parked();
+        let linked = view
+            .read_with(cx, |v, _| v.summary.work_item.clone())
+            .unwrap();
+        assert_eq!(linked.url, "https://bitbucket.org/acme/app/pull-requests/7");
 
         let view = fresh(cx);
         let manual = monocode_core::session_groups::parse_github_work_item(

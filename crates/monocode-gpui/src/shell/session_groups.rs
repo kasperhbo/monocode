@@ -1081,7 +1081,7 @@ impl Shell {
         )
     }
 
-    /// SessionCard's linked issue or PR, opened on GitHub. Hover underlines
+    /// SessionCard's linked issue or PR, opened in the browser. Hover underlines
     /// it as a link; with no number shown, the line runs under the icon.
     pub(super) fn work_item_badge(
         &self,
@@ -1650,7 +1650,7 @@ impl Shell {
         let initial = self.session_metadata(id, cx).summary.work_item.clone();
         let input = cx.new(|cx| {
             input::Input::field(
-                "GitHub issue or pull request URL",
+                "Issue or pull request URL",
                 "https://github.com/owner/repo/pull/123",
                 content(0.3),
                 cx,
@@ -1700,7 +1700,10 @@ impl Shell {
             match parse_github_work_item(dialog.input.read(cx).content.trim()) {
                 Some(item) => Some(item),
                 None => {
-                    dialog.error = Some("Enter a valid GitHub issue or pull request URL.".into());
+                    dialog.error = Some(
+                        "Enter a valid GitHub issue or pull request URL, or a Bitbucket pull request URL."
+                            .into(),
+                    );
                     cx.notify();
                     return;
                 }
@@ -1838,7 +1841,7 @@ impl Shell {
                                                         .text_size(px(11.))
                                                         .text_color(content(0.45))
                                                         .child(
-                                                            "Paste the full github.com URL. The linked item will appear on the session card.",
+                                                            "Paste the full github.com or bitbucket.org URL. The linked item will appear on the session card.",
                                                         ),
                                                 }),
                                         )
@@ -2264,9 +2267,17 @@ mod tests {
                     .unwrap()
                     .input
                     .update(cx, |i, cx| {
-                        i.set_text("https://github.com/acme/app/pull/42".into(), cx)
+                        i.set_text(
+                            "https://bitbucket.org/acme/app/pull-requests/42/diff".into(),
+                            cx,
+                        )
                     });
                 shell.save_link(true, w, cx);
+                let linked = shell.session_summaries[&a].work_item.clone().unwrap();
+                assert_eq!(
+                    linked.url,
+                    "https://bitbucket.org/acme/app/pull-requests/42"
+                );
                 shell.run_menu(MenuTarget::Session(a), "link-work-item", None, w, cx);
                 assert!(shell.link_dialog.as_ref().unwrap().editing);
             })
