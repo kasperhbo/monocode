@@ -29,7 +29,13 @@ optional, scope: `read:pipeline:bitbucket`. Atlassian API tokens cannot be
 changed after they are created, so include it when you create the token. Without
 it the build still expands and says which scope is missing; to turn steps on,
 create a new token with the scope and reconnect. Builds from other services
-(SonarCloud and the like) have no steps and just link out.
+(SonarCloud and the like) have no steps and just link out. The steps of a
+finished build are not refreshed until the build runs again.
+
+Bitbucket allows
+[1,000 repository requests per rolling hour](https://support.atlassian.com/bitbucket-cloud/docs/api-request-limits/)
+for your account, shared by all your tools and tokens. When that limit is
+reached, MonoCode says so. It frees up within the hour.
 
 **Needs attention** shows open pull requests where you are a reviewer or the
 author. Bitbucket has no cross-repository to-do feed, so this is answered per

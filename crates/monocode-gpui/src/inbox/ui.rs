@@ -2126,8 +2126,8 @@ impl Inbox {
                             .when(expanded, |d| {
                                 match url.as_ref().and_then(|url| self.build_details.get(url)) {
                                     None => d.child(message("Loading steps…")),
-                                    Some(Err(text)) => d.child(error(text.clone())),
-                                    Some(Ok(details)) => d
+                                    Some((_, Err(text))) => d.child(error(text.clone())),
+                                    Some((_, Ok(details))) => d
                                         .when_some(details.notice.clone(), |d, notice| d.child(message(notice)))
                                         .children(details.steps.iter().map(|step| div().pl(px(25.)).text_size(px(12.)).text_color(content(0.7)).child(format!("{} · {}", step.name, step.state.replace('_', " "))))),
                                 }
@@ -3066,6 +3066,51 @@ mod tests {
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
         cx.refresh().unwrap();
         cx.run_until_parked();
+    }
+    #[gpui::test]
+    fn a_refresh_reads_steps_only_for_builds_that_can_have_changed(cx: &mut TestAppContext) {
+        let window = fixture(cx);
+        window
+            .update(cx, |fixture, _, cx| {
+                fixture.inbox.update(cx, |inbox, _| {
+                    let url = "https://bitbucket.org/acme/app/pipelines/results/7";
+                    let check = |state: &str, completed: Option<&str>| model::Check {
+                        state: state.into(),
+                        url: Some(url.into()),
+                        completed_at: completed.map(Into::into),
+                        ..Default::default()
+                    };
+                    let running = check("pending", None);
+                    let finished = check("success", Some("2026-10-07T10:00:00Z"));
+                    let rerun = check("success", Some("2026-10-07T11:00:00Z"));
+                    let mut loads = |current: &model::Check, read_for: &model::Check, ok| {
+                        let steps = model::bitbucket::BitbucketBuildDetails {
+                            steps: vec![],
+                            annotations: vec![],
+                            notice: None,
+                        };
+                        let result = if ok { Ok(steps) } else { Err("failed".into()) };
+                        inbox
+                            .build_details
+                            .insert(url.into(), (read_for.clone(), result));
+                        inbox.checks = Some(Checks {
+                            checks: vec![current.clone()],
+                            ..Default::default()
+                        });
+                        inbox.expanded_builds.clear();
+                        assert!(inbox.builds_to_load().is_empty(), "collapsed");
+                        inbox.expanded_builds.insert(url.into());
+                        inbox.builds_to_load().len()
+                    };
+                    assert_eq!(loads(&running, &running, true), 1, "still running");
+                    assert_eq!(loads(&finished, &running, true), 1, "just finished");
+                    assert_eq!(loads(&finished, &finished, true), 0, "already read");
+                    assert_eq!(loads(&running, &finished, true), 1, "running again");
+                    assert_eq!(loads(&rerun, &finished, true), 1, "ran again unseen");
+                    assert_eq!(loads(&finished, &finished, false), 1, "reading failed");
+                });
+            })
+            .unwrap();
     }
     #[gpui::test]
     fn the_inbox_opens_scoped_to_its_project_and_labels_projects_by_appearance(

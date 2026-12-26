@@ -70,8 +70,14 @@ pub(crate) struct Inbox {
     diff_view: Entity<DiffView>,
     checks: Option<Checks>,
     expanded_builds: std::collections::HashSet<String>,
-    build_details:
-        std::collections::HashMap<String, Result<model::bitbucket::BitbucketBuildDetails, String>>,
+    /// Steps per build link, with the check they were read for.
+    build_details: std::collections::HashMap<
+        String,
+        (
+            model::Check,
+            Result<model::bitbucket::BitbucketBuildDetails, String>,
+        ),
+    >,
     tab: Tab,
     loading: bool,
     detail_loading: bool,
@@ -234,15 +240,6 @@ impl Inbox {
                             {
                                 this.load_detail(false, cx);
                                 if this.tab == Tab::Checks && !this.extra_loading {
-                                    if let Some(item) = this.item() {
-                                        for url in this.expanded_builds.clone() {
-                                            if let Some(build) =
-                                                model::bitbucket::build_id(&url, &item.repo)
-                                            {
-                                                this.load_build(url, item.clone(), build, cx);
-                                            }
-                                        }
-                                    }
                                     this.checks = None;
                                     this.set_tab(Tab::Checks, cx);
                                 }
@@ -781,6 +778,9 @@ impl Inbox {
                         }
                         if let Some(checks) = checks {
                             this.checks = Some(checks);
+                            for check in this.builds_to_load() {
+                                this.load_build(check, cx);
+                            }
                         }
                     }
                     Err(error) => this.extra_error = Some(error),
@@ -945,22 +945,44 @@ impl Inbox {
         cx.notify();
     }
     fn toggle_build(&mut self, url: String, cx: &mut Context<Self>) {
-        if self.expanded_builds.remove(&url) {
-            cx.notify();
-            return;
+        if !self.expanded_builds.remove(&url) {
+            self.build_details.remove(&url);
+            if let Some(check) = self.build(&url) {
+                self.load_build(check, cx);
+            }
+            self.expanded_builds.insert(url);
         }
-        let Some(item) = self.item() else {
+        cx.notify();
+    }
+    fn build(&self, url: &str) -> Option<model::Check> {
+        self.checks
+            .as_ref()?
+            .checks
+            .iter()
+            .find(|check| check.url.as_deref() == Some(url))
+            .cloned()
+    }
+    /// Expanded builds whose steps can differ from what is shown: running ones,
+    /// and ones that changed since their steps were read, such as a build that
+    /// just finished or was run again.
+    fn builds_to_load(&self) -> Vec<model::Check> {
+        self.expanded_builds
+            .iter()
+            .filter_map(|url| self.build(url).map(|check| (url, check)))
+            .filter(|(url, check)| {
+                check.state == "pending"
+                    || !matches!(self.build_details.get(*url), Some((read, Ok(_))) if read == check)
+            })
+            .map(|(_, check)| check)
+            .collect()
+    }
+    fn load_build(&mut self, check: model::Check, cx: &mut Context<Self>) {
+        let (Some(item), Some(url)) = (self.item(), check.url.clone()) else {
             return;
         };
         let Some(build) = model::bitbucket::build_id(&url, &item.repo) else {
             return;
         };
-        self.expanded_builds.insert(url.clone());
-        self.build_details.remove(&url);
-        self.load_build(url, item, build, cx);
-        cx.notify();
-    }
-    fn load_build(&mut self, url: String, item: Item, build: String, cx: &mut Context<Self>) {
         let data_dir = self.service.data_dir.clone();
         let generation = self.detail_generation;
         let task = cx.background_executor().spawn(async move {
@@ -970,7 +992,7 @@ impl Inbox {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.detail_generation == generation {
-                    this.build_details.insert(url, result);
+                    this.build_details.insert(url, (check, result));
                     cx.notify();
                 }
             });

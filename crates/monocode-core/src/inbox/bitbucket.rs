@@ -37,7 +37,8 @@ struct BitbucketConfig {
     #[serde(default)]
     account_id: String,
     /// Overrides the API origin in tests; never persisted.
-    #[serde(skip)]
+    #[cfg_attr(test, serde(default))]
+    #[cfg_attr(not(test), serde(skip))]
     api_base: String,
 }
 
@@ -401,13 +402,9 @@ fn bitbucket_work_item_thread_for(
         item_path(repo, number)
     );
     let response = bitbucket_get(config, &path)?;
-    let mut thread = parse_work_item_thread(&response.value, response.has_next_page)?;
-    let details = bitbucket_get(config, &item_path(repo, number))
-        .and_then(|response| parse_work_item_details(&response.value))?;
-    thread.review_decision = details.review_decision;
-    thread.base_ref_name = details.base_ref_name;
-    thread.head_ref_name = details.head_ref_name;
-    Ok(thread)
+    // Branches and review state come from the details, which are always read
+    // alongside; reading the pull request again here would waste a request.
+    parse_work_item_thread(&response.value, response.has_next_page)
 }
 
 fn bitbucket_work_item_comment_for(
@@ -452,32 +449,18 @@ fn bitbucket_pr_checks_for(
     number: i64,
 ) -> Result<BitbucketPrChecks, String> {
     validate_item("pr", number)?;
-    let base = item_path(repo, number);
-    let pr = bitbucket_get(config, &base)?;
-    let head_oid = pr
-        .value
-        .pointer("/source/commit/hash")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    if head_oid.is_empty() {
-        return Err("Bitbucket did not return the pull request head commit".into());
-    }
-    // Read the statuses of the captured commit rather than the PR, so a push
-    // between the two requests cannot pair newer results with this head.
     let (rows, truncated) = bitbucket_get_values(
         config,
         &format!(
-            "/repositories/{}/commit/{}/statuses?pagelen=100&sort=-updated_on",
-            repo_path(repo),
-            encode_component(&head_oid)
+            "{}/statuses?pagelen=100&sort=-updated_on",
+            item_path(repo, number)
         ),
         MAX_LISTED_ROWS,
     )?;
     if truncated {
         return Err("Bitbucket returned too many build statuses to summarize".into());
     }
-    parse_pr_checks(&json!({ "values": rows }), head_oid)
+    parse_pr_checks(&json!({ "values": rows }))
 }
 
 const PIPELINES_SCOPE: &str = "read:pipeline:bitbucket";
@@ -512,25 +495,31 @@ fn bitbucket_build_details_for(
         annotations: Vec::new(),
         notice: Some(text),
     };
-    let uuid = match find_pipeline_uuid(config, repo, number) {
-        Ok((Some(uuid), _)) => uuid,
-        Ok((None, true)) => {
-            return Ok(notice(
-                "Couldn't find this build among the most recent pipelines.".into(),
-            ))
-        }
-        Ok((None, false)) => return Ok(notice("Bitbucket has no steps for this build.".into())),
-        Err(error) if is_scope_error(&error) => {
-            return Ok(notice(missing_pipelines_scope_notice()))
-        }
-        Err(error) => return Err(error),
+    let steps_path = |pipeline: &str| {
+        format!(
+            "/repositories/{}/pipelines/{}/steps/?pagelen=100",
+            repo_path(repo),
+            encode_component(pipeline)
+        )
     };
-    let path = format!(
-        "/repositories/{}/pipelines/{}/steps/?pagelen=100",
-        repo_path(repo),
-        encode_component(&uuid)
-    );
-    match bitbucket_get_values(config, &path, MAX_LISTED_ROWS) {
+    let direct = steps_path(&number.to_string());
+    let first = match get_following_redirects(config, &direct, "application/json") {
+        // Taking a build number here is undocumented, so keep a way around it.
+        Err(ureq::Error::Status(400 | 404, _)) => match find_pipeline_uuid(config, repo, number) {
+            Ok((Some(uuid), _)) => bitbucket_get(config, &steps_path(&uuid)),
+            Ok((None, true)) => {
+                return Ok(notice(
+                    "Couldn't find this build among the most recent pipelines.".into(),
+                ))
+            }
+            Ok((None, false)) => {
+                return Ok(notice("Bitbucket has no steps for this build.".into()))
+            }
+            Err(error) => Err(error),
+        },
+        result => read_response(result),
+    };
+    match first.and_then(|first| collect_values(config, first, MAX_LISTED_ROWS)) {
         Ok((rows, truncated)) => {
             let mut details = parse_build_steps(&json!({ "values": rows }))?;
             if truncated {
@@ -552,15 +541,14 @@ fn find_pipeline_uuid(
     number: i64,
 ) -> Result<(Option<String>, bool), String> {
     let base = format!("/repositories/{}/pipelines", repo_path(repo));
-    match bitbucket_get(config, &format!("{base}/{number}")) {
-        Ok(response) => {
-            if let Some(uuid) = pipeline_uuid_for(&response.value, number) {
+    match get_following_redirects(config, &format!("{base}/{number}"), "application/json") {
+        // Not addressable by number here; fall through to the list.
+        Err(ureq::Error::Status(400 | 404, _)) => {}
+        result => {
+            if let Some(uuid) = pipeline_uuid_for(&read_response(result)?.value, number) {
                 return Ok((Some(uuid), false));
             }
         }
-        Err(error) if is_scope_error(&error) => return Err(error),
-        // Not addressable by number here; fall through to the list.
-        Err(_) => {}
     }
     let (rows, truncated) = bitbucket_get_values(
         config,
@@ -622,15 +610,23 @@ fn parse_build_steps(value: &Value) -> Result<BitbucketBuildDetails, String> {
     })
 }
 
-fn parse_pr_checks(value: &Value, head_oid: String) -> Result<BitbucketPrChecks, String> {
+fn parse_pr_checks(value: &Value) -> Result<BitbucketPrChecks, String> {
     let rows = value
         .get("values")
         .and_then(Value::as_array)
         .ok_or_else(|| "Bitbucket did not return build statuses".to_string())?;
+    let commit = |row: &Value| {
+        row.pointer("/commit/hash")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let head_oid = rows.first().map(commit).unwrap_or_default();
     let mut seen = std::collections::HashSet::new();
     let mut checks = Vec::new();
-    // Newest first, so the first row per key is the current result.
-    for row in rows {
+    // Newest first, so the first row per key is the current result. A push
+    // between two pages must not mix the builds of two commits.
+    for row in rows.iter().filter(|row| commit(row) == head_oid) {
         let name = string_field(row, "name")
             .filter(|name| !name.is_empty())
             .or_else(|| string_field(row, "key"))
@@ -1076,10 +1072,17 @@ fn bitbucket_get_values(
     path: &str,
     max_items: usize,
 ) -> Result<(Vec<Value>, bool), String> {
-    let mut path = path.to_string();
+    collect_values(config, bitbucket_get(config, path)?, max_items)
+}
+
+/// `bitbucket_get_values` for a first page that was already read.
+fn collect_values(
+    config: &BitbucketConfig,
+    mut response: BitbucketResponse,
+    max_items: usize,
+) -> Result<(Vec<Value>, bool), String> {
     let mut values: Vec<Value> = Vec::new();
-    for _ in 0..MAX_PAGES {
-        let response = bitbucket_get(config, &path)?;
+    for page in 1..=MAX_PAGES {
         let rows = response
             .value
             .get("values")
@@ -1103,10 +1106,13 @@ fn bitbucket_get_values(
         if values.len() >= max_items {
             return Ok((values, true));
         }
+        if page == MAX_PAGES {
+            break;
+        }
         // Only follow pagination links on the configured API, so credentials
         // never leave it.
         match next.strip_prefix(config.api_base()) {
-            Some(rest) => path = rest.to_string(),
+            Some(rest) => response = bitbucket_get(config, rest)?,
             None => return Err("Bitbucket returned an unexpected pagination link".into()),
         }
     }
@@ -1271,6 +1277,9 @@ fn forbidden_error(body: &str) -> String {
 }
 
 fn bitbucket_http_error(status: u16, body: &str) -> String {
+    if status == 429 {
+        return "Bitbucket's hourly request limit is reached. It frees up within the hour.".into();
+    }
     let message = serde_json::from_str::<Value>(body).ok().and_then(|value| {
         value
             .pointer("/error/message")
@@ -1871,9 +1880,8 @@ mod tests {
             { "key": "", "name": "" }
         ]});
 
-        let checks = parse_pr_checks(&value, "abc123".into()).unwrap();
+        let checks = parse_pr_checks(&value).unwrap();
 
-        assert_eq!(checks.head_oid, "abc123");
         let summary: Vec<_> = checks
             .checks
             .iter()
@@ -1903,26 +1911,64 @@ mod tests {
     }
 
     #[test]
-    fn pr_checks_read_the_statuses_of_the_captured_head_commit() {
-        let (config, server) = serve(vec![
-            ok(json!({ "source": { "commit": { "hash": "deadbeef" } } })),
-            ok(json!({ "values": [
-                { "key": "ci", "name": "CI", "state": "FAILED", "updated_on": "2026-10-07T00:00:00Z" }
-            ]})),
-        ]);
+    fn pr_checks_take_the_head_commit_from_the_statuses() {
+        let (config, server) = serve(vec![ok(json!({ "values": [
+            { "key": "ci", "name": "CI", "state": "FAILED", "commit": { "hash": "deadbeef" } }
+        ]}))]);
 
         let checks = bitbucket_pr_checks_for(&config, "acme/app", 7).unwrap();
 
         let requests = server.join().unwrap();
-        assert!(requests[0].starts_with("GET /repositories/acme/app/pullrequests/7 "));
         assert!(
-            requests[1].starts_with("GET /repositories/acme/app/commit/deadbeef/statuses?"),
+            requests[0].starts_with(
+                "GET /repositories/acme/app/pullrequests/7/statuses?pagelen=100&sort=-updated_on "
+            ),
             "{}",
-            requests[1]
+            requests[0]
         );
-        assert!(requests[1].contains("pagelen=100"));
         assert_eq!(checks.head_oid, "deadbeef");
         assert_eq!(checks.checks[0].state, "fail");
+    }
+
+    /// Everything the native Inbox asks for on one 30-second refresh of a pull
+    /// request with the Builds tab open and one running build expanded.
+    #[test]
+    fn a_refresh_reads_three_requests_plus_one_per_running_build() {
+        let steps = || ok(json!({ "values": [] }));
+        let (config, server) = serve(vec![
+            ok(json!({ "id": 7, "source": { "branch": { "name": "topic" } } })),
+            ok(json!({ "values": [] })),
+            ok(
+                json!({ "values": [{ "key": "ci", "name": "CI", "state": "INPROGRESS",
+                "url": "https://bitbucket.org/acme/app/pipelines/results/42" }] }),
+            ),
+            steps(),
+            // Spare answers, so that extra requests are counted.
+            steps(),
+            steps(),
+        ]);
+        let directory = tempfile::tempdir().unwrap();
+        write_config(directory.path(), &config).unwrap();
+        let service = crate::inbox::Service {
+            data_dir: directory.path().into(),
+            cwd: directory.path().into(),
+        };
+        let item = crate::inbox::Item {
+            provider: "bitbucket".into(),
+            kind: "pr".into(),
+            repo: "acme/app".into(),
+            number: 7,
+            ..Default::default()
+        };
+
+        assert_eq!(service.details(&item).unwrap().head_ref_name, "topic");
+        service.thread(&item).unwrap();
+        let checks = service.checks(&item).unwrap();
+        let build = build_id(checks.checks[0].url.as_deref().unwrap(), &item.repo).unwrap();
+        bitbucket_build_details(service.data_dir.clone(), item.repo.clone(), build).unwrap();
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3 + 1, "{requests:#?}");
     }
 
     #[test]
@@ -1992,20 +2038,22 @@ mod tests {
     }
 
     #[test]
-    fn pr_checks_gather_every_status_page_for_the_captured_commit() {
+    fn pr_checks_gather_every_status_page_without_mixing_commits() {
+        let row = |key: &str, commit: &str| json!({ "key": key, "name": key, "state": "SUCCESSFUL", "commit": { "hash": commit } });
         let (config, server) = serve(vec![
-            ok(json!({ "source": { "commit": { "hash": "deadbeef" } } })),
             ok(json!({
-                "values": [{ "key": "a", "name": "A", "state": "SUCCESSFUL" }],
-                "next": "{BASE}/repositories/acme/app/commit/deadbeef/statuses?page=2"
+                "values": [row("a", "new")],
+                "next": "{BASE}/repositories/acme/app/pullrequests/7/statuses?page=2"
             })),
-            ok(json!({ "values": [{ "key": "b", "name": "B", "state": "FAILED" }] })),
+            ok(json!({ "values": [row("b", "new"), row("c", "old")] })),
         ]);
 
         let checks = bitbucket_pr_checks_for(&config, "acme/app", 7).unwrap();
 
-        assert_eq!(server.join().unwrap().len(), 3);
-        assert_eq!(checks.checks.len(), 2);
+        assert_eq!(server.join().unwrap().len(), 2);
+        assert_eq!(checks.head_oid, "new");
+        let names: Vec<_> = checks.checks.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
     }
 
     #[test]
@@ -2024,7 +2072,7 @@ mod tests {
 
     #[test]
     fn pr_checks_reject_a_malformed_status_payload() {
-        let error = parse_pr_checks(&json!({ "oops": [] }), String::new()).unwrap_err();
+        let error = parse_pr_checks(&json!({ "oops": [] })).unwrap_err();
         assert_eq!(error, "Bitbucket did not return build statuses");
     }
 
@@ -2075,35 +2123,35 @@ mod tests {
     }
 
     #[test]
-    fn build_details_resolve_a_pipeline_by_number_then_list_steps() {
+    fn build_details_read_every_page_of_steps_by_build_number() {
+        let step = json!({ "name": "Build", "state": { "name": "COMPLETED", "result": { "name": "SUCCESSFUL" } } });
         let (config, server) = serve(vec![
-            ok(json!({ "build_number": 42, "uuid": "{abc-123}" })),
-            ok(json!({ "values": [
-                { "name": "Build", "state": { "name": "COMPLETED", "result": { "name": "SUCCESSFUL" } } }
-            ]})),
+            ok(json!({
+                "values": [step],
+                "next": "{BASE}/repositories/acme/app/pipelines/42/steps/?page=2"
+            })),
+            ok(json!({ "values": [step] })),
         ]);
 
         let details = bitbucket_build_details_for(&config, "acme/app", "42").unwrap();
 
         let requests = server.join().unwrap();
-        assert!(requests[0].starts_with("GET /repositories/acme/app/pipelines/42 "));
+        assert_eq!(requests.len(), 2);
         assert!(
-            requests[1].starts_with("GET /repositories/acme/app/pipelines/%7Babc-123%7D/steps/?"),
+            requests[0].starts_with("GET /repositories/acme/app/pipelines/42/steps/?pagelen=100 "),
             "{}",
-            requests[1]
+            requests[0]
         );
-        assert_eq!(details.steps.len(), 1);
+        assert_eq!(details.steps.len(), 2);
         assert_eq!(details.notice, None);
     }
 
     #[test]
-    fn build_details_fall_back_to_the_pipeline_list_when_the_number_is_not_addressable() {
+    fn build_details_fall_back_to_the_uuid_when_the_number_is_not_addressable() {
+        let missing = || (404, Vec::new(), "{}".to_string());
         let (config, server) = serve(vec![
-            (
-                404,
-                Vec::new(),
-                json!({ "error": { "message": "nope" } }).to_string(),
-            ),
+            missing(),
+            missing(),
             ok(json!({ "values": [
                 { "build_number": 43, "uuid": "{other}" },
                 { "build_number": 42, "uuid": "{abc-123}" }
@@ -2114,10 +2162,38 @@ mod tests {
         let details = bitbucket_build_details_for(&config, "acme/app", "42").unwrap();
 
         let requests = server.join().unwrap();
-        assert!(requests[1].contains("/pipelines/?sort=-created_on&pagelen=100"));
-        assert!(requests[2].contains("/pipelines/%7Babc-123%7D/steps/"));
+        assert!(requests[1].starts_with("GET /repositories/acme/app/pipelines/42 "));
+        assert!(requests[2].contains("/pipelines/?sort=-created_on&pagelen=100"));
+        assert!(requests[3].contains("/pipelines/%7Babc-123%7D/steps/"));
         assert!(details.steps.is_empty());
         assert_eq!(details.notice, None);
+    }
+
+    #[test]
+    fn build_details_do_not_look_further_when_the_request_is_refused() {
+        for (status, expected) in [
+            (401, "Bitbucket email or API token is invalid"),
+            (
+                429,
+                "Bitbucket's hourly request limit is reached. It frees up within the hour.",
+            ),
+            (500, "boom"),
+        ] {
+            let refused = || {
+                let body = json!({ "error": { "message": "boom" } });
+                (status, Vec::new(), body.to_string())
+            };
+            let (config, server) = serve(vec![refused()]);
+            let error = bitbucket_build_details_for(&config, "acme/app", "42").unwrap_err();
+            assert_eq!(server.join().unwrap().len(), 1);
+            assert_eq!(error, expected);
+
+            // Nor does the lookup itself go on to list pipelines.
+            let (config, server) = serve(vec![(404, Vec::new(), "{}".into()), refused()]);
+            let error = bitbucket_build_details_for(&config, "acme/app", "42").unwrap_err();
+            assert_eq!(server.join().unwrap().len(), 2);
+            assert_eq!(error, expected);
+        }
     }
 
     #[test]
@@ -2143,6 +2219,7 @@ mod tests {
     fn build_details_report_a_missing_pipeline_without_erroring() {
         let (config, server) = serve(vec![
             (404, Vec::new(), "{}".to_string()),
+            (404, Vec::new(), "{}".to_string()),
             ok(json!({ "values": [ { "build_number": 7, "uuid": "{x}" } ] })),
         ]);
 
@@ -2156,7 +2233,7 @@ mod tests {
     }
 
     #[test]
-    fn build_details_reject_a_bad_build_number_and_surface_real_errors() {
+    fn build_details_reject_a_bad_build_number() {
         let config = BitbucketConfig {
             email: "e".into(),
             token: "t".into(),
@@ -2170,16 +2247,5 @@ mod tests {
                 "{bad:?}"
             );
         }
-        let (config, server) = serve(vec![
-            ok(json!({ "build_number": 42, "uuid": "{u}" })),
-            (
-                500,
-                Vec::new(),
-                json!({ "error": { "message": "boom" } }).to_string(),
-            ),
-        ]);
-        let error = bitbucket_build_details_for(&config, "acme/app", "42").unwrap_err();
-        server.join().unwrap();
-        assert_eq!(error, "boom");
     }
 }

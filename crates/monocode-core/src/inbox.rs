@@ -250,7 +250,7 @@ pub struct Diff {
     pub patch: String,
     pub truncated: bool,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Check {
     pub name: String,

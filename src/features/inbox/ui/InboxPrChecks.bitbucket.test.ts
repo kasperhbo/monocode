@@ -182,6 +182,31 @@ it("still expands without the pipeline scope and says which scope to add", async
   expect(container.querySelector('[role="alert"]')).toBeNull();
 });
 
+it("stops reading the steps of a finished build until it runs again", async () => {
+  const finished = {
+    state: "pass" as const,
+    completedAt: "2026-10-07T10:02:00Z",
+  };
+  await show([check({ state: "pending" })]);
+  await act(async () => byLabel("Pipeline details")!.click());
+  expect(invoke).toHaveBeenCalledTimes(1);
+  await show([check({ state: "pending" })]);
+  expect(invoke).toHaveBeenCalledTimes(2);
+
+  // A finished build moves to another group, which closes its row.
+  await show([check(finished)]);
+  await act(async () => byLabel("Pipeline details")!.click());
+  expect(invoke).toHaveBeenCalledTimes(3);
+  await show([check(finished)]);
+  expect(invoke).toHaveBeenCalledTimes(3);
+
+  // Run again and finished between two polls.
+  await show([check({ ...finished, completedAt: "2026-10-07T11:00:00Z" })]);
+  expect(invoke).toHaveBeenCalledTimes(4);
+  await show([check({ ...finished, completedAt: "2026-10-07T11:00:00Z" })]);
+  expect(invoke).toHaveBeenCalledTimes(4);
+});
+
 it("says there are no steps when a build really has none", async () => {
   invoke.mockResolvedValue({ steps: [], annotations: [], notice: null });
   await show([check()]);

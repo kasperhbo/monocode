@@ -238,11 +238,20 @@ function PrCheckRow({
   useEffect(() => {
     if (autoExpand && expandable) setExpanded(true);
   }, [autoExpand, expandable]);
+  // Bitbucket limits requests per hour, so steps of a finished build are read
+  // once; expanding the row again or a change to the build reads them anew.
+  const settled = bitbucket && check.state !== "pending";
+  const stepsRead = useRef(false);
   useEffect(() => {
+    stepsRead.current = false;
     setDetails(null);
   }, [detailsKey]);
   useEffect(() => {
-    if (!expanded || !jobId || (!bitbucket && !cwd)) return;
+    if (!expanded || !jobId || (!bitbucket && !cwd)) {
+      stepsRead.current = false;
+      return;
+    }
+    if (settled && stepsRead.current) return;
     let active = true;
     setLoading(true);
     setError(null);
@@ -253,7 +262,9 @@ function PrCheckRow({
     )
       .then(
         (result) => {
-          if (active) setDetails(result);
+          if (!active) return;
+          stepsRead.current = true;
+          setDetails(result);
         },
         (reason: unknown) => {
           if (active)
@@ -266,7 +277,17 @@ function PrCheckRow({
     return () => {
       active = false;
     };
-  }, [expanded, cwd, repo, jobId, bitbucket, detailsKey, refreshToken, retry]);
+  }, [
+    expanded,
+    cwd,
+    repo,
+    jobId,
+    bitbucket,
+    settled,
+    detailsKey,
+    refreshToken,
+    retry,
+  ]);
   const mark = checkMark(check.state);
   const status = checkStateLabel(check.state);
   const duration = checkDuration(check.startedAt, check.completedAt);
