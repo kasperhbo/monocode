@@ -19,8 +19,8 @@ ask about an item, or start work in a local project.
 The **Builds** tab on a pull request lists the builds Bitbucket reports for its
 head commit: Pipelines and third-party builds such as SonarCloud. It is called
 Builds rather than Checks because Bitbucket's own merge checks (such as "no
-commits behind") are a different thing, and they are not available through the
-API. Each row shows its result and duration and opens the build on Bitbucket.
+commits behind") are a different thing, and MonoCode does not show them. Each row
+shows its result and duration and opens the build on Bitbucket.
 This reads commit statuses, so it uses the `read:repository:bitbucket` scope, and
 it refreshes every 30 seconds while the tab is open.
 
