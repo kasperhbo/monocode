@@ -269,9 +269,11 @@ fn api(endpoint: &str) -> Result<Value, String> {
     serde_json::from_str(&text).map_err(|e| e.to_string())
 }
 /// Only canonical GitHub repository slugs enter a gh API endpoint or query.
+/// The link records no provider, so its URL says whose repository it names.
 fn canonical(item: &WorkItem) -> bool {
     let parts = item.repo.split('/').collect::<Vec<_>>();
-    item.number != 0
+    (item.url.is_empty() || item.url.starts_with("https://github.com/"))
+        && item.number != 0
         && parts.len() == 2
         && parts.iter().all(|p| {
             !p.is_empty()
@@ -475,4 +477,31 @@ fn fetch(
         cards.insert(card.session, card);
     }
     (cards, details)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_github_links_are_polled() {
+        let polled = |url: &str| {
+            canonical(&WorkItem {
+                kind: "pr".into(),
+                repo: "acme/app".into(),
+                number: 1,
+                url: url.into(),
+            })
+        };
+        assert!(polled("https://github.com/acme/app/pull/1"));
+        assert!(polled(""));
+        for url in [
+            "https://bitbucket.org/acme/app/pull-requests/1",
+            "https://gitlab.com/acme/app/-/merge_requests/1",
+            "https://github.com.evil.test/acme/app/pull/1",
+            "https://github.com@evil.test/acme/app/pull/1",
+            "https://evil.test/https://github.com/acme/app/pull/1",
+        ] {
+            assert!(!polled(url), "{url}");
+        }
+    }
 }
