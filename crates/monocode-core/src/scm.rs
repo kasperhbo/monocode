@@ -377,13 +377,15 @@ pub fn github_repo(cwd: &Path) -> Result<String, String> {
     github_repo_for(&expand_home(cwd))
 }
 
-/// Create a GitHub pull request with `gh` and return its URL.
+/// Create a pull request and return its URL: on Bitbucket when MonoCode pushes
+/// there, else with `gh`. `data_dir` holds the Bitbucket sign-in.
 pub fn pr_create(
     cwd: &Path,
     title: &str,
     body: &str,
     base: &str,
     head: &str,
+    data_dir: Option<&Path>,
 ) -> Result<String, String> {
     if remote_workspace::is_remote(cwd) {
         return remote_workspace::command(
@@ -395,6 +397,10 @@ pub fn pr_create(
     let title = title.trim();
     if title.is_empty() {
         return Err("Pull request title cannot be empty".into());
+    }
+    if let Some((repo, _)) = bitbucket_push_target(&root) {
+        let dir = data_dir.ok_or("Connect Bitbucket in Settings")?;
+        return bitbucket::create_pr(dir, &repo, title, body.trim(), base.trim(), head.trim());
     }
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)

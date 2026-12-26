@@ -39,9 +39,11 @@ reached, MonoCode says so. It frees up within the hour.
 
 In a project whose current branch is pushed to Bitbucket, the **Changes** panel
 and the phone show the branch's pull request with **View PR**. The phone may be
-up to a minute behind. Mentioning "this PR" in a first message, or pasting a
-Bitbucket pull request link, links the session to it. This does not work in
-projects opened over SSH.
+up to a minute behind. **Create PR** opens a pull request into the default
+branch of the repository the branch is pushed to. For a fork, that is the fork
+itself, not the repository it was forked from. Mentioning "this PR" in a first
+message, or pasting a Bitbucket pull request link, links the session to it. This
+does not work in projects opened over SSH.
 
 **Needs attention** shows open pull requests where you are a reviewer or the
 author. Bitbucket has no cross-repository to-do feed, so this is answered per

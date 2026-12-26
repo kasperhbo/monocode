@@ -397,20 +397,86 @@ pub(crate) fn branch_pr(app: &Path, repo: &str, branch: &str, polled: bool) -> O
             return pr;
         }
     }
-    let pr = branch_pr_for(&config, repo, branch).ok().flatten();
+    let asked = Instant::now();
+    let pr = branch_pr_for(&config, repo, branch, None).ok().flatten();
     let mut recent = BRANCH_PRS.lock().ok()?;
     recent.retain(|_, (at, _)| at.elapsed() < BRANCH_PR_TTL);
-    recent.insert(key, (Instant::now(), pr.clone()));
+    // A pull request created since `asked` is newer than this answer.
+    if recent.get(&key).is_none_or(|(at, _)| *at <= asked) {
+        recent.insert(key, (Instant::now(), pr.clone()));
+    }
     pr
 }
 
-fn branch_pr_for(config: &BitbucketConfig, repo: &str, branch: &str) -> Result<Option<Pr>, String> {
+/// Create a pull request from `head` into `base`, both in `repo`, and return
+/// its URL. Like `gh`, refuses when one is already open between them.
+pub(crate) fn create_pr(
+    app: &Path,
+    repo: &str,
+    title: &str,
+    body: &str,
+    base: &str,
+    head: &str,
+) -> Result<String, String> {
+    let config = require_config(app)?;
+    let existing = branch_pr_for(&config, repo, head, Some(base))?;
+    if let Some(open) = existing.filter(|pr| pr.state == "open") {
+        return Err(format!(
+            "A pull request for branch \"{head}\" into branch \"{base}\" already exists:\n{}",
+            open.url
+        ));
+    }
+    let created = bitbucket_post_json(
+        &config,
+        &format!("/repositories/{}/pullrequests", repo_path(repo)),
+        json!({
+            "title": title,
+            "description": body,
+            "source": { "branch": { "name": head } },
+            "destination": { "branch": { "name": base } },
+        }),
+    )
+    .and_then(|response| {
+        parse_pr(&response.value, repo, None)
+            .ok_or_else(|| "Bitbucket did not return the new pull request".to_string())
+    });
+    if let Ok(mut recent) = BRANCH_PRS.lock() {
+        let key = (app.to_path_buf(), repo.to_string(), head.to_string());
+        match &created {
+            Ok(pr) => recent.insert(key, (Instant::now(), Some(branch_status(pr)))),
+            // Bitbucket may have created it even when its answer was lost.
+            Err(_) => recent.remove(&key),
+        };
+    }
+    created.map(|pr| pr.url)
+}
+
+fn branch_status(pr: &BitbucketWorkItem) -> Pr {
+    Pr {
+        number: pr.number,
+        title: pr.title.clone(),
+        url: pr.url.clone(),
+        state: pr.state.clone(),
+    }
+}
+
+/// `base` narrows it to pull requests into that branch.
+fn branch_pr_for(
+    config: &BitbucketConfig,
+    repo: &str,
+    branch: &str,
+    base: Option<&str>,
+) -> Result<Option<Pr>, String> {
     // An unescaped quote ends the string, and Bitbucket answers 400.
-    let branch = branch.replace('\\', r"\\").replace('"', r#"\""#);
+    let escape = |name: &str| name.replace('\\', r"\\").replace('"', r#"\""#);
+    let branch = escape(branch);
     // `=` minds case, which a remote URL need not match. `~` does not, but also
     // finds longer names, so the rows are checked below.
-    let query =
+    let mut query =
         format!("source.branch.name=\"{branch}\" AND source.repository.full_name~\"{repo}\"");
+    if let Some(base) = base {
+        query += &format!(" AND destination.branch.name=\"{}\"", escape(base));
+    }
     let path = format!(
         "/repositories/{}/pullrequests?sort=-created_on&pagelen={MAX_PR_PAGE}{ALL_STATES}\
          &fields=values.id,values.title,values.state,values.links.html.href,\
@@ -426,17 +492,9 @@ fn branch_pr_for(config: &BitbucketConfig, repo: &str, branch: &str) -> Result<O
                 .is_some_and(|source| source.eq_ignore_ascii_case(repo))
         });
     }
-    let mut prs = parse_pr_list(&value, repo, None)?;
-    let best = prs.iter().position(|pr| pr.state == "open").unwrap_or(0);
-    Ok((best < prs.len()).then(|| {
-        let pr = prs.swap_remove(best);
-        Pr {
-            number: pr.number,
-            title: pr.title,
-            url: pr.url,
-            state: pr.state,
-        }
-    }))
+    let prs = parse_pr_list(&value, repo, None)?;
+    let open = prs.iter().find(|pr| pr.state == "open");
+    Ok(open.or(prs.first()).map(branch_status))
 }
 
 fn bitbucket_work_item_details_for(
@@ -1327,7 +1385,10 @@ fn forbidden_error(body: &str) -> String {
         })
         .unwrap_or_default();
     if required.is_empty() {
-        "Bitbucket denied access; check the API token's scopes".into()
+        match error_text(body) {
+            Some(text) => format!("Bitbucket denied access: {text}"),
+            None => "Bitbucket denied access; check the API token's scopes".into(),
+        }
     } else {
         format!(
             "Bitbucket API token is missing a required scope: {}",
@@ -1340,15 +1401,26 @@ fn bitbucket_http_error(status: u16, body: &str) -> String {
     if status == 429 {
         return "Bitbucket's hourly request limit is reached. It frees up within the hour.".into();
     }
-    let message = serde_json::from_str::<Value>(body).ok().and_then(|value| {
-        value
-            .pointer("/error/message")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    });
-    message.unwrap_or_else(|| format!("Bitbucket request failed ({status})"))
+    error_text(body).unwrap_or_else(|| format!("Bitbucket request failed ({status})"))
+}
+
+/// Bitbucket's own explanation. The message can be a bare "Bad request", with
+/// the reason only in `detail` or `fields`.
+fn error_text(body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let error = value.get("error")?;
+    let mut lines: Vec<String> = ["message", "detail"]
+        .iter()
+        .filter_map(|key| string_field(error, key))
+        .collect();
+    let fields = error.get("fields").and_then(Value::as_object);
+    for (field, reasons) in fields.into_iter().flatten() {
+        for reason in reasons.as_array().into_iter().flatten() {
+            lines.extend(reason.as_str().map(|reason| format!("{field}: {reason}")));
+        }
+    }
+    lines.retain(|line| !line.is_empty());
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 fn encode_component(value: &str) -> String {
@@ -1727,8 +1799,8 @@ mod tests {
     /// One canned response: status, extra headers, body.
     type Canned = (u16, Vec<(&'static str, String)>, String);
 
-    /// Serves `responses` in order on a local port and returns the raw request
-    /// heads (request line plus headers) it saw.
+    /// Serves `responses` in order on a local port and returns the raw requests
+    /// (request line, headers and any body) it saw.
     fn serve(responses: Vec<Canned>) -> (BitbucketConfig, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1771,6 +1843,17 @@ mod tests {
                             break;
                         }
                         head.push_str(&line);
+                    }
+                    let length = head.lines().find_map(|line| {
+                        let (name, value) = line.split_once(": ")?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.parse::<usize>().unwrap())
+                    });
+                    if let Some(length) = length {
+                        let mut body = vec![0; length];
+                        reader.read_exact(&mut body).unwrap();
+                        head.push_str("\r\n");
+                        head.push_str(&String::from_utf8(body).unwrap());
                     }
                 }
                 requests.push(head);
@@ -1874,7 +1957,7 @@ mod tests {
             (&[], None),
         ] {
             let (config, server) = serve(vec![pr_rows(rows)]);
-            let pr = branch_pr_for(&config, "acme/app", "topic").unwrap();
+            let pr = branch_pr_for(&config, "acme/app", "topic", None).unwrap();
             server.join().unwrap();
             let found = pr.as_ref().map(|pr| (pr.number, pr.state.as_str()));
             assert_eq!(found, expected, "{rows:?}");
@@ -1887,7 +1970,7 @@ mod tests {
             "source": { "repository": { "full_name": "acme/app-fork" } } });
         let (config, server) = serve(vec![ok(json!({ "values": [fork] }))]);
 
-        let pr = branch_pr_for(&config, "acme/app", r#"fix/"a"\b&é"#).unwrap();
+        let pr = branch_pr_for(&config, "acme/app", r#"fix/"a"\b&é"#, None).unwrap();
         assert_eq!(pr, None);
 
         let requests = server.join().unwrap();
@@ -1980,6 +2063,143 @@ mod tests {
 
         delete_config(app.path()).unwrap();
         assert_eq!(number(true), None, "disconnected");
+    }
+
+    fn create_topic_pr(checkout: &Path, app: Option<&Path>) -> Result<String, String> {
+        crate::scm::pr_create(checkout, " Add x ", " Why \n", "main", "topic", app)
+    }
+
+    #[test]
+    fn creating_a_pull_request_posts_it_and_the_phone_sees_it_at_once() {
+        let checkout = bitbucket_checkout();
+        let app = tempfile::tempdir().unwrap();
+        let polled = || {
+            crate::scm::pr_status(checkout.path(), Some(app.path()), true)
+                .unwrap()
+                .map(|pr| (pr.number, pr.state))
+        };
+        let url = "https://bitbucket.org/acme/app/pull-requests/7";
+        let created = json!({ "id": 7, "title": "Add x", "state": "OPEN",
+            "links": { "html": { "href": url } } });
+        let (config, server) = serve(vec![
+            pr_rows(&[]),
+            // A merged pull request for the branch is no obstacle.
+            pr_rows(&[(3, "MERGED")]),
+            (201, Vec::new(), created.to_string()),
+        ]);
+        write_config(app.path(), &config).unwrap();
+        assert_eq!(polled(), None);
+
+        let result = create_topic_pr(checkout.path(), Some(app.path()));
+
+        assert_eq!(result, Ok(url.to_string()));
+        assert_eq!(polled(), Some((7, "open".into())));
+        let requests = server.join().unwrap();
+        assert!(requests[1].starts_with("GET "), "{}", requests[1]);
+        let into_main = encode_component(" AND destination.branch.name=\"main\"");
+        assert!(requests[1].contains(&into_main), "{}", requests[1]);
+        let (head, body) = requests[2].split_once("\r\n\r\n").unwrap();
+        assert!(
+            head.starts_with("POST /repositories/acme/app/pullrequests HTTP/1.1\r\n"),
+            "{head}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(body).unwrap(),
+            json!({
+                "title": "Add x",
+                "description": "Why",
+                "source": { "branch": { "name": "topic" } },
+                "destination": { "branch": { "name": "main" } },
+            })
+        );
+    }
+
+    #[test]
+    fn a_pull_request_is_not_created_over_an_open_one_or_without_an_answer() {
+        let checkout = bitbucket_checkout();
+        let app = tempfile::tempdir().unwrap();
+        for (response, expected) in [
+            (
+                pr_rows(&[(7, "OPEN")]),
+                "A pull request for branch \"topic\" into branch \"main\" already exists:\n\
+                 https://bitbucket.org/acme/app/pull-requests/7",
+            ),
+            (
+                (401, Vec::new(), "{}".into()),
+                "Bitbucket email or API token is invalid",
+            ),
+        ] {
+            let (config, server) = serve(vec![response]);
+            write_config(app.path(), &config).unwrap();
+            let error = create_topic_pr(checkout.path(), Some(app.path())).unwrap_err();
+            assert_eq!(error, expected);
+            assert_eq!(server.join().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_refused_pull_request_says_why_and_is_sent_once() {
+        let checkout = bitbucket_checkout();
+        let app = tempfile::tempdir().unwrap();
+        let error = |error: Value| json!({ "type": "error", "error": error }).to_string();
+        let redirect = |to: &str| (307, vec![("Location", to.to_string())], String::new());
+        for (refusal, expected) in [
+            (
+                (
+                    400,
+                    vec![],
+                    error(json!({ "message": "Bad request",
+                        "fields": { "source": ["This field is required.", "Not found."] },
+                        "detail": "You must specify a valid source branch." })),
+                ),
+                "Bad request\nYou must specify a valid source branch.\n\
+                 source: This field is required.\nsource: Not found.",
+            ),
+            (
+                (403, vec![], error(json!({ "message": "Read-only." }))),
+                "Bitbucket denied access: Read-only.",
+            ),
+            (
+                (500, vec![], String::new()),
+                "Bitbucket request failed (500)",
+            ),
+            (
+                redirect("http://other.invalid/steal"),
+                "Bitbucket request failed (307)",
+            ),
+            (
+                redirect("/repositories/acme/new/pullrequests"),
+                "Bitbucket request failed (307)",
+            ),
+        ] {
+            let (config, server) = serve(vec![
+                pr_rows(&[]),
+                pr_rows(&[]),
+                refusal,
+                pr_rows(&[(7, "OPEN")]),
+            ]);
+            write_config(app.path(), &config).unwrap();
+            assert_eq!(branch_pr(app.path(), "acme/app", "topic", false), None);
+            let result = create_topic_pr(checkout.path(), Some(app.path()));
+            assert_eq!(result.unwrap_err(), expected);
+            // The cached "none" is dropped, in case it was created after all.
+            assert!(branch_pr(app.path(), "acme/app", "topic", true).is_some());
+            let requests = server.join().unwrap();
+            let posts = requests.iter().filter(|r| r.starts_with("POST ")).count();
+            assert_eq!((requests.len(), posts), (4, 1));
+        }
+    }
+
+    #[test]
+    fn creating_a_pull_request_without_a_connection_points_to_settings() {
+        let checkout = bitbucket_checkout();
+        let app = tempfile::tempdir().unwrap();
+        for app in [Some(app.path()), None] {
+            assert_eq!(
+                create_topic_pr(checkout.path(), app).unwrap_err(),
+                "Connect Bitbucket in Settings"
+            );
+        }
     }
 
     #[test]

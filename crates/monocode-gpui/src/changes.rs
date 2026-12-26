@@ -806,7 +806,7 @@ impl Changes {
             cx,
         );
     }
-    /// generatePrContent, `gh pr create`, then the browser.
+    /// generatePrContent, `scm::pr_create`, then the browser.
     fn open_created_pr(
         &mut self,
         harness: Option<TextHarness>,
@@ -816,9 +816,10 @@ impl Changes {
         self.busy = Some("pr".into());
         cx.notify();
         let cwd = PathBuf::from(&self.cwd);
+        let data_dir = self.data_dir.clone();
         let work = cx
             .background_executor()
-            .spawn(async move { create_pr_blocking(harness, &cwd) });
+            .spawn(async move { create_pr_blocking(harness, &cwd, data_dir.as_deref()) });
         cx.spawn_in(window, async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -1858,11 +1859,12 @@ pub(crate) fn generate_commit_message(
     })
 }
 
-/// generatePrContent, falling back to the commits, then `gh pr create`; the
+/// generatePrContent, falling back to the commits, then `scm::pr_create`; the
 /// new pull request's URL. Blocking.
 pub(crate) fn create_pr_blocking(
     harness: Option<TextHarness>,
     cwd: &std::path::Path,
+    data_dir: Option<&std::path::Path>,
 ) -> Result<String, String> {
     let range = scm::range_context(cwd)?;
     let parsed = harness.and_then(|harness| {
@@ -1886,7 +1888,7 @@ pub(crate) fn create_pr_blocking(
         .map(|(_, b)| b)
         .filter(|b| !b.is_empty())
         .unwrap_or_else(|| range.commit_summary.trim().to_owned());
-    scm::pr_create(cwd, &title, &body, &range.base, &range.head)
+    scm::pr_create(cwd, &title, &body, &range.base, &range.head, data_dir)
 }
 
 /// A read-only one-shot turn, as the React text harness runs: the final

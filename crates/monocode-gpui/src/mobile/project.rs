@@ -376,6 +376,7 @@ pub(crate) fn git_action(
     root: &Path,
     params: &Value,
     chosen: Option<(Kind, Option<String>)>,
+    data_dir: Option<&Path>,
 ) -> Result<Value, String> {
     // The harness picked in the phone's composer writes the commit message and
     // pull request, as the desktop's panel uses its session's.
@@ -424,7 +425,7 @@ pub(crate) fn git_action(
             }
             scm::push(root)?;
             if create_pr {
-                Ok(json!({ "url": create_pr_url(root, harness())? }))
+                Ok(json!({ "url": create_pr_url(root, harness(), data_dir)? }))
             } else {
                 Ok(json!({}))
             }
@@ -434,19 +435,20 @@ pub(crate) fn git_action(
             if scm::diff_index(root)?.ahead > 0 {
                 scm::push(root)?;
             }
-            Ok(json!({ "url": create_pr_url(root, harness())? }))
+            Ok(json!({ "url": create_pr_url(root, harness(), data_dir)? }))
         }
         _ => Err("Unsupported git action".into()),
     }
 }
 
 /// createMobilePr: the Changes panel's generated title and body (or the
-/// commits, when no provider can write them), then `gh pr create`.
+/// commits, when no provider can write them), then `scm::pr_create`.
 fn create_pr_url(
     root: &Path,
     harness: Option<crate::changes::TextHarness>,
+    data_dir: Option<&Path>,
 ) -> Result<String, String> {
-    crate::changes::create_pr_blocking(harness, root).map(|url| url.trim().to_string())
+    crate::changes::create_pr_blocking(harness, root, data_dir).map(|url| url.trim().to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -969,9 +971,9 @@ mod tests {
         assert_eq!(status["remote"], false);
         assert_eq!(status["canGenerate"], true);
 
-        git_action(root, &json!({ "action": "stageAll" }), None).unwrap();
+        git_action(root, &json!({ "action": "stageAll" }), None, None).unwrap();
         assert_eq!(changes(root, None).unwrap()["files"][0]["staged"], true);
-        assert!(git_action(root, &json!({ "action": "nope" }), None).is_err());
+        assert!(git_action(root, &json!({ "action": "nope" }), None, None).is_err());
         assert!(resolve_root(root, Some("/not/a/worktree")).is_err());
         assert_eq!(worktrees(root).unwrap()["worktrees"], json!([]));
     }

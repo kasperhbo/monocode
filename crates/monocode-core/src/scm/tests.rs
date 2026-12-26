@@ -923,9 +923,23 @@ fn split_github_repo_reads_owner_and_name() {
 fn pr_create_rejects_empty_title() {
     let dir = tmp();
     assert_eq!(
-        pr_create(dir.path(), "  ", "", "main", "feature").unwrap_err(),
+        pr_create(dir.path(), "  ", "", "main", "feature", None).unwrap_err(),
         "Pull request title cannot be empty"
     );
+}
+
+#[test]
+fn pr_create_still_uses_gh_when_the_branch_is_not_pushed_to_bitbucket() {
+    let dir = tmp();
+    let root = dir.path();
+    assert!(init_git_commit(root, &[("a.txt", "a")]));
+    // An unknown host, so gh refuses before it goes online.
+    let origin = "https://git.invalid/acme/app.git";
+    assert!(git(root, &["remote", "add", "origin", origin]));
+    let backup = "https://bitbucket.org/acme/app.git";
+    assert!(git(root, &["remote", "add", "backup", backup]));
+    let error = pr_create(root, "Title", "", "main", "topic", None).unwrap_err();
+    assert!(error.contains("gh"), "{error}");
 }
 
 fn git_cmd_path(cmd: &Command) -> Vec<PathBuf> {

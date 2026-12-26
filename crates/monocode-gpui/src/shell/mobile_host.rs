@@ -806,11 +806,15 @@ impl Shell {
                 let chosen = cx
                     .try_global::<crate::settings::Preferences>()
                     .and_then(|p| p.background_text_model());
+                let store = self.store.clone();
                 cx.background_executor()
                     .spawn(async move {
                         let cwd = PathBuf::from(cwd);
                         let outcome = project::resolve_root(&cwd, params["worktreePath"].as_str())
-                            .and_then(|root| project::git_action(&root, &params, chosen));
+                            .and_then(|root| {
+                                let data_dir = locked(&store)?.data_dir().map(Path::to_path_buf);
+                                project::git_action(&root, &params, chosen, data_dir.as_deref())
+                            });
                         if let Ok(mut slot) = slot.lock() {
                             *slot = Some(outcome);
                         }
