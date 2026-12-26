@@ -581,6 +581,336 @@ fn bitbucket_pr_checks_for(
     parse_pr_checks(&json!({ "values": rows }))
 }
 
+/// What a merge dialog needs before anyone confirms.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MergeOptions {
+    /// Bitbucket's own names, such as `rebase_fast_forward`.
+    pub strategies: Vec<String>,
+    pub default_strategy: String,
+    /// Why Bitbucket would refuse the merge now, one sentence each.
+    pub blockers: Vec<String>,
+    /// A required check has no result yet, so the merge can still be refused.
+    pub unfinished: bool,
+    /// Set when the checks could not be read: then nothing is known about them.
+    pub checks_error: Option<String>,
+}
+
+pub fn merge_options(app: &Path, repo: &str, number: i64) -> Result<MergeOptions, String> {
+    let config = require_config(app)?;
+    merge_options_for(&config, &validate_repo(repo)?, number)
+}
+
+fn merge_options_for(
+    config: &BitbucketConfig,
+    repo: &str,
+    number: i64,
+) -> Result<MergeOptions, String> {
+    validate_item("pr", number)?;
+    let path = item_path(repo, number);
+    // Bitbucket leaves both fields out unless asked.
+    let pr = bitbucket_get(
+        config,
+        &format!(
+            "{path}?fields=destination.branch.merge_strategies,\
+             destination.branch.default_merge_strategy"
+        ),
+    )?
+    .value;
+    let strategies: Vec<String> = pr
+        .pointer("/destination/branch/merge_strategies")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str().map(str::to_string))
+        .collect();
+    let first = strategies
+        .first()
+        .ok_or("Bitbucket did not say how this pull request can be merged")?;
+    let default_strategy = pr
+        .pointer("/destination/branch/default_merge_strategy")
+        .and_then(Value::as_str)
+        .filter(|name| strategies.iter().any(|strategy| strategy == name))
+        .unwrap_or(first)
+        .to_string();
+    let checks = bitbucket_get_values(
+        config,
+        &format!("{path}/mergeability/checks"),
+        MAX_LISTED_ROWS,
+    )
+    .and_then(|(rows, _)| parse_merge_checks(&rows));
+    let (blockers, unfinished, checks_error) = match checks {
+        Ok((blockers, unfinished)) => (blockers, unfinished, None),
+        Err(error) => (vec![], false, Some(error)),
+    };
+    Ok(MergeOptions {
+        strategies,
+        default_strategy,
+        blockers,
+        unfinished,
+        checks_error,
+    })
+}
+
+/// The checks that block the merge, and whether a required one is undecided.
+fn parse_merge_checks(rows: &[Value]) -> Result<(Vec<String>, bool), String> {
+    let mut blockers = Vec::new();
+    let mut unfinished = false;
+    for row in rows {
+        // A failed check does not always block, so only `blocking` counts.
+        let blocking = row
+            .get("blocking")
+            .and_then(Value::as_bool)
+            .ok_or("Bitbucket returned a merge check without a result")?;
+        if blocking {
+            blockers.push(blocker_text(row));
+        } else if row.get("required").and_then(Value::as_bool) == Some(true) {
+            unfinished |= matches!(
+                string_field(row, "status").as_deref(),
+                Some("PENDING" | "UNKNOWN")
+            );
+        }
+    }
+    Ok((blockers, unfinished))
+}
+
+fn blocker_text(row: &Value) -> String {
+    let text = |path: &str| row.pointer(path).and_then(Value::as_str).unwrap_or("");
+    let number = |path: &str| {
+        row.pointer(path)
+            .and_then(Value::as_i64)
+            .map_or("?".to_string(), |number| number.to_string())
+    };
+    let (check, kind) = (text("/type"), text("/check/kind"));
+    match (check, kind) {
+        ("pullrequest_state_check", _) => {
+            "The pull request is not open, or is already in a merge queue.".into()
+        }
+        ("current_user_permission_check", _) => {
+            "You do not have permission to merge this pull request.".into()
+        }
+        ("git_mergeability_check", _) if text("/reason") == "conflicts" => {
+            "The pull request has merge conflicts.".into()
+        }
+        ("git_mergeability_check", _) => "Git cannot merge these branches.".into(),
+        ("merge_queue_check", _) => "The merge queue does not accept this pull request.".into(),
+        (_, "minimum_approvals") => format!(
+            "Approvals: {} of {}.",
+            number("/observed/approval_count"),
+            number("/requirement/minimum_approvals")
+        ),
+        (_, "minimum_successful_builds") => format!(
+            "Successful builds: {} of {}.",
+            number("/observed/successful_build_count"),
+            number("/requirement/minimum_successful_builds")
+        ),
+        (_, "no_changes_requested") => "A reviewer requested changes.".into(),
+        (_, "failed_builds") => "A build failed.".into(),
+        (_, "in_progress_builds") => "A build is still running.".into(),
+        (_, "resolved_tasks") => format!(
+            "Unresolved tasks: {}.",
+            number("/observed/unresolved_task_count")
+        ),
+        _ => {
+            let name = [text("/check/name"), kind, check]
+                .into_iter()
+                .find(|name| !name.is_empty())
+                .unwrap_or("merge check")
+                .replace('_', " ");
+            match text("/message").trim() {
+                "" => format!("Not passed: {name}."),
+                message => format!("{name}: {message}"),
+            }
+        }
+    }
+}
+
+/// Runs `close`, `draft`, `ready` or `merge:<strategy>` and returns the pull
+/// request as it is afterwards. One that is still open after a merge has a
+/// merge that Bitbucket did not confirm yet.
+pub fn pr_action(
+    app: &Path,
+    repo: &str,
+    number: i64,
+    action: &str,
+) -> Result<BitbucketWorkItem, String> {
+    let config = require_config(app)?;
+    let repo = validate_repo(repo)?;
+    validate_item("pr", number)?;
+    let result = match action {
+        "close" => bitbucket_post_json(
+            &config,
+            &format!("{}/decline", item_path(&repo, number)),
+            json!({}),
+        )
+        .and_then(|response| returned_pr(&response.value, &repo)),
+        "draft" | "ready" => set_draft(&config, &repo, number, action == "draft"),
+        _ => match action
+            .strip_prefix("merge:")
+            .filter(|name| !name.is_empty())
+        {
+            Some(strategy) => merge_pr(&config, &repo, number, strategy, &MERGE_POLLS),
+            None => return Err("Unknown Bitbucket pull request action".into()),
+        },
+    };
+    // Also after an error: Bitbucket may have acted when its answer was lost.
+    if let Ok(mut recent) = BRANCH_PRS.lock() {
+        recent.retain(|(of_app, of_repo, _), (_, pr)| {
+            of_app != app
+                || !of_repo.eq_ignore_ascii_case(&repo)
+                || pr.as_ref().is_none_or(|pr| pr.number != number)
+        });
+    }
+    result
+}
+
+fn returned_pr(value: &Value, repo: &str) -> Result<BitbucketWorkItem, String> {
+    parse_pr(value, repo, None).ok_or_else(|| "Bitbucket did not return the pull request".into())
+}
+
+/// Atlassian does not document what a PUT does to fields it leaves out, so
+/// everything it could change is read first and sent back as it was.
+fn set_draft(
+    config: &BitbucketConfig,
+    repo: &str,
+    number: i64,
+    draft: bool,
+) -> Result<BitbucketWorkItem, String> {
+    let path = item_path(repo, number);
+    let mut pr = bitbucket_get(
+        config,
+        &format!(
+            "{path}?fields=title,description,close_source_branch,reviewers.uuid,\
+             destination.branch.name"
+        ),
+    )?
+    .value;
+    let complete = pr["title"].is_string()
+        && pr["description"].is_string()
+        && pr["close_source_branch"].is_boolean()
+        && pr["destination"]["branch"]["name"].is_string()
+        && pr["reviewers"]
+            .as_array()
+            .is_some_and(|people| people.iter().all(|person| person["uuid"].is_string()));
+    if !complete {
+        return Err(
+            "Bitbucket did not return the whole pull request, so it was not changed".into(),
+        );
+    }
+    pr["draft"] = draft.into();
+    let response = read_response(send_json(config, "PUT", &path, pr))?;
+    let updated = returned_pr(&response.value, repo)?;
+    if updated.draft != draft {
+        return Err("Bitbucket did not change the draft state".into());
+    }
+    Ok(updated)
+}
+
+/// Waits between reads of a running merge: a minute, in seven requests.
+const MERGE_POLLS: [Duration; 7] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+    Duration::from_secs(5),
+    Duration::from_secs(9),
+    Duration::from_secs(15),
+    Duration::from_secs(25),
+];
+
+fn merge_pr(
+    config: &BitbucketConfig,
+    repo: &str,
+    number: i64,
+    strategy: &str,
+    polls: &[Duration],
+) -> Result<BitbucketWorkItem, String> {
+    let path = item_path(repo, number);
+    // `async` answers at once with a task. Waiting for the merge itself could
+    // outlast HTTP_TIMEOUT and leave its result unknown.
+    let answer = send_json(
+        config,
+        "POST",
+        &format!("{path}/merge?async=true"),
+        json!({
+            "type": "pullrequest",
+            "merge_strategy": strategy,
+            // Left out, Bitbucket does what the author chose for the branch.
+            "close_source_branch": false,
+        }),
+    );
+    let task = answer
+        .as_ref()
+        .ok()
+        .and_then(|response| merge_task_path(config, response.header("Location")?));
+    if let Some(pr) = merge_answer(answer, repo)? {
+        return Ok(pr);
+    }
+    // From here the merge may be running, so it is only read, never resent.
+    if let Some(task) = task {
+        for wait in polls {
+            std::thread::sleep(*wait);
+            let answer = get_following_redirects(config, &task, "application/json");
+            match &answer {
+                // Only these say how the merge itself went.
+                Err(ureq::Error::Status(400 | 409, _)) => {}
+                Ok(response) if response.status() == 200 => {}
+                Err(ureq::Error::Status(429, _)) => break,
+                _ => continue,
+            }
+            if let Some(pr) = merge_answer(answer, repo)? {
+                return Ok(pr);
+            }
+        }
+    }
+    bitbucket_get(config, &path)
+        .and_then(|response| returned_pr(&response.value, repo))
+        .map_err(|_| {
+            "Bitbucket has not confirmed the merge. It may still be running, so check the pull request before you merge again.".into()
+        })
+}
+
+/// The merged pull request, None while the outcome is not known, or why
+/// Bitbucket did not merge. Reads the answers to the merge and to its task.
+fn merge_answer(
+    answer: Result<ureq::Response, ureq::Error>,
+    repo: &str,
+) -> Result<Option<BitbucketWorkItem>, String> {
+    use ureq::ErrorKind::{ConnectionFailed, Dns};
+    let response = match answer {
+        Ok(response) if (200..300).contains(&response.status()) => response,
+        Err(ureq::Error::Status(409, _)) => {
+            return Err("A branch changed while Bitbucket was merging, so nothing was merged. Review the changes and try again.".into());
+        }
+        // Lost on the way back, or Bitbucket gave up waiting for itself. A 503
+        // is a refusal: the merge queue could not be read.
+        Err(ureq::Error::Status(status, _)) if status >= 500 && status != 503 => return Ok(None),
+        Err(ureq::Error::Transport(error)) if !matches!(error.kind(), Dns | ConnectionFailed) => {
+            return Ok(None);
+        }
+        refused => return read_response(refused).map(|_| None),
+    };
+    let body = response.into_string().unwrap_or_default();
+    if let Some(reason) = error_text(&body) {
+        return Err(reason);
+    }
+    let value: Value = serde_json::from_str(&body).unwrap_or_default();
+    let pr = value.get("merge_result").unwrap_or(&value);
+    Ok(parse_pr(pr, repo, None).filter(|pr| pr.state == "merged"))
+}
+
+/// The API path of a merge task. None for a URL that is not on the configured
+/// API, so credentials never leave it.
+fn merge_task_path(config: &BitbucketConfig, location: &str) -> Option<String> {
+    let location = location.trim();
+    let url = if location.starts_with('/') {
+        format!("{}{location}", origin(config.api_base()))
+    } else {
+        location.to_string()
+    };
+    url.strip_prefix(config.api_base())
+        .filter(|path| path.starts_with('/'))
+        .map(str::to_string)
+}
+
 const PIPELINES_SCOPE: &str = "read:pipeline:bitbucket";
 
 fn missing_pipelines_scope_notice() -> String {
@@ -1290,16 +1620,26 @@ fn bitbucket_post_json(
     path: &str,
     body: Value,
 ) -> Result<BitbucketResponse, String> {
+    read_response(send_json(config, "POST", path, body))
+}
+
+/// Sent once, and a redirect is not followed.
+// `ureq::Error` is large, but its callers consume it directly.
+#[allow(clippy::result_large_err)]
+fn send_json(
+    config: &BitbucketConfig,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> Result<ureq::Response, ureq::Error> {
     let url = format!("{}{path}", config.api_base());
-    read_response(
-        bitbucket_agent()
-            .post(&url)
-            .set("Authorization", &basic_auth(config))
-            .set("Accept", "application/json")
-            .set("User-Agent", USER_AGENT)
-            .set("Content-Type", "application/json")
-            .send_string(&body.to_string()),
-    )
+    bitbucket_agent()
+        .request(method, &url)
+        .set("Authorization", &basic_auth(config))
+        .set("Accept", "application/json")
+        .set("User-Agent", USER_AGENT)
+        .set("Content-Type", "application/json")
+        .send_string(&body.to_string())
 }
 
 /// Fetches a plain-text body such as a raw diff.
@@ -2341,6 +2681,357 @@ mod tests {
         );
         assert_eq!(checks.head_oid, "deadbeef");
         assert_eq!(checks.checks[0].state, "fail");
+    }
+
+    const ITEM: &str = "/repositories/acme/app/pullrequests/7";
+
+    fn pr_json(state: &str, draft: bool) -> Value {
+        json!({ "id": 7, "title": "Add x", "state": state, "draft": draft })
+    }
+    fn refusal(status: u16, message: &str) -> Canned {
+        let body = json!({ "type": "error", "error": { "message": message } });
+        (status, vec![], body.to_string())
+    }
+    fn queued(location: &str) -> Canned {
+        (202, vec![("Location", location.to_string())], String::new())
+    }
+    /// `serve` does not fill in {BASE} in headers, so this uses the relative form.
+    fn task() -> String {
+        format!("{ITEM}/merge/task-status/abc")
+    }
+    fn pending() -> Canned {
+        ok(json!({ "task_status": "PENDING" }))
+    }
+    /// The request line without the HTTP version, and the JSON body.
+    fn sent(request: &str) -> (String, Value) {
+        let (head, body) = request.split_once("\r\n\r\n").unwrap_or((request, ""));
+        let line = head.lines().next().unwrap();
+        (
+            line.trim_end_matches(" HTTP/1.1").to_string(),
+            serde_json::from_str(body).unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn a_merge_task_is_read_only_on_the_configured_api() {
+        let (config, _server) = serve(vec![]);
+        let config = BitbucketConfig {
+            api_base: String::new(),
+            ..config
+        };
+        for location in [
+            "https://api.bitbucket.org/2.0/repositories/acme/app/t",
+            "/2.0/repositories/acme/app/t",
+        ] {
+            assert_eq!(
+                merge_task_path(&config, location).as_deref(),
+                Some("/repositories/acme/app/t")
+            );
+        }
+        for location in [
+            "https://api.bitbucket.org.evil.invalid/2.0/t",
+            "https://api.bitbucket.org/2.0.evil/t",
+            "http://api.bitbucket.org/2.0/t",
+            "",
+        ] {
+            assert_eq!(merge_task_path(&config, location), None, "{location}");
+        }
+    }
+
+    /// Merges with three short polls and returns the state it ended in, plus
+    /// every request.
+    fn merge(answers: Vec<Canned>) -> (Result<String, String>, Vec<(String, Value)>) {
+        let (config, server) = serve(answers);
+        let polls = [Duration::from_millis(1); 3];
+        let result = merge_pr(&config, "acme/app", 7, "squash", &polls).map(|pr| pr.state);
+        let requests = server.join().unwrap();
+        (
+            result,
+            requests.iter().map(|request| sent(request)).collect(),
+        )
+    }
+    fn lines(requests: &[(String, Value)]) -> Vec<&str> {
+        requests.iter().map(|(line, _)| line.as_str()).collect()
+    }
+
+    #[test]
+    fn a_merge_sends_the_strategy_and_keeps_the_source_branch() {
+        let (result, requests) = merge(vec![ok(pr_json("MERGED", false))]);
+
+        assert_eq!(result, Ok("merged".into()));
+        assert_eq!(
+            requests,
+            [(
+                format!("POST {ITEM}/merge?async=true"),
+                json!({ "type": "pullrequest", "merge_strategy": "squash",
+                    "close_source_branch": false })
+            )]
+        );
+    }
+
+    #[test]
+    fn a_queued_merge_is_followed_until_it_ends_and_sent_once() {
+        let post = format!("POST {ITEM}/merge?async=true");
+        let poll = format!("GET {}", task());
+        let done =
+            || ok(json!({ "task_status": "SUCCESS", "merge_result": pr_json("MERGED", false) }));
+        for (ending, expected) in [
+            (done(), Ok("merged".to_string())),
+            (
+                refusal(400, "Removed from the merge queue."),
+                Err("Removed from the merge queue.".into()),
+            ),
+            // The documented error body, without relying on its status.
+            (
+                refusal(200, "A merge check failed."),
+                Err("A merge check failed.".into()),
+            ),
+            (
+                (409, vec![], String::new()),
+                Err("A branch changed while Bitbucket was merging, so nothing was merged. Review the changes and try again.".into()),
+            ),
+        ] {
+            let (result, requests) = merge(vec![queued(&task()), pending(), ending]);
+            assert_eq!(result, expected);
+            assert_eq!(lines(&requests), [&*post, &*poll, &*poll]);
+        }
+        // One unreadable poll says nothing about the merge.
+        let (result, _) = merge(vec![queued(&task()), (502, vec![], String::new()), done()]);
+        assert_eq!(result, Ok("merged".into()));
+    }
+
+    #[test]
+    fn a_merge_without_a_known_end_is_neither_a_success_nor_a_failure() {
+        let post = format!("POST {ITEM}/merge?async=true");
+        let poll = format!("GET {}", task());
+        let read = format!("GET {ITEM}");
+        let open = || ok(pr_json("OPEN", false));
+        let limit = || refusal(429, "Rate limit");
+        for (answers, expected) in [
+            // Still running after the last poll.
+            (
+                vec![queued(&task()), pending(), pending(), pending(), open()],
+                vec![&post, &poll, &poll, &poll, &read],
+            ),
+            // No more requests than needed once the hourly limit is reached.
+            (
+                vec![queued(&task()), limit(), open()],
+                vec![&post, &poll, &read],
+            ),
+            // A task elsewhere is not followed, so the token stays here.
+            (
+                vec![queued("http://other.invalid/task"), open()],
+                vec![&post, &read],
+            ),
+            (
+                vec![(202, vec![], String::new()), open()],
+                vec![&post, &read],
+            ),
+            // Bitbucket timed out on its own merge, which may still land.
+            (vec![refusal(555, "Timed out"), open()], vec![&post, &read]),
+        ] {
+            let (result, requests) = merge(answers);
+            assert_eq!(result, Ok("open".into()));
+            assert_eq!(lines(&requests), expected);
+        }
+        // Finished in the meantime.
+        let (result, _) = merge(vec![
+            refusal(555, "Timed out"),
+            ok(pr_json("MERGED", false)),
+        ]);
+        assert_eq!(result, Ok("merged".into()));
+        // Not even the pull request can be read.
+        let (result, _) = merge(vec![queued(&task()), limit(), limit()]);
+        let error = result.unwrap_err();
+        assert!(error.contains("may still be running"), "{error}");
+    }
+
+    #[test]
+    fn a_refused_merge_says_why_and_is_not_tried_again() {
+        for (answer, expected) in [
+            (
+                refusal(400, "2 approvals are required."),
+                "2 approvals are required.",
+            ),
+            (
+                refusal(503, "The merge queue could not be checked."),
+                "The merge queue could not be checked.",
+            ),
+            (
+                refusal(429, "Rate limit"),
+                "Bitbucket's hourly request limit is reached. It frees up within the hour.",
+            ),
+            (
+                (
+                    307,
+                    vec![("Location", format!("{ITEM}/merge"))],
+                    String::new(),
+                ),
+                "Bitbucket request failed (307)",
+            ),
+        ] {
+            let (result, requests) = merge(vec![answer]);
+            assert_eq!(result, Err(expected.to_string()));
+            assert_eq!(requests.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_draft_change_sends_back_everything_else_as_it_was() {
+        let whole = json!({
+            "title": " Add x ", "description": "Why\n\nBecause ", "close_source_branch": true,
+            "destination": { "branch": { "name": "release" } },
+            "reviewers": [{ "uuid": "{ada}" }, { "uuid": "{bob}" }],
+        });
+        for draft in [true, false] {
+            let (config, server) = serve(vec![ok(whole.clone()), ok(pr_json("OPEN", draft))]);
+            let pr = set_draft(&config, "acme/app", 7, draft).unwrap();
+            assert_eq!(pr.draft, draft);
+
+            let requests = server.join().unwrap();
+            let mut body = whole.clone();
+            body["draft"] = draft.into();
+            assert_eq!(sent(&requests[1]), (format!("PUT {ITEM}"), body));
+        }
+        // Without the reviewers there is nothing safe to send.
+        let mut partial = whole.clone();
+        partial.as_object_mut().unwrap().remove("reviewers");
+        let (config, server) = serve(vec![ok(partial)]);
+        let error = set_draft(&config, "acme/app", 7, true).unwrap_err();
+        assert!(error.contains("it was not changed"), "{error}");
+        assert_eq!(server.join().unwrap().len(), 1);
+        // An ignored field is not reported as done.
+        let (config, _server) = serve(vec![ok(whole), ok(pr_json("OPEN", false))]);
+        assert!(set_draft(&config, "acme/app", 7, true).is_err());
+    }
+
+    #[test]
+    fn merge_options_name_what_blocks_and_what_is_not_known() {
+        let check = |kind: &str, blocking: bool, status: &str, more: Value| {
+            let mut row = json!({ "type": kind, "status": status, "required": true,
+                "blocking": blocking });
+            let more = more.as_object().unwrap().clone();
+            row.as_object_mut().unwrap().extend(more);
+            row
+        };
+        let standard = |kind: &str| json!({ "check": { "kind": kind } });
+        let branch = |default: &str| {
+            ok(json!({ "destination": { "branch": {
+                "merge_strategies": ["merge_commit", "squash", "octopus"],
+                "default_merge_strategy": default } } }))
+        };
+        let checks = ok(json!({ "values": [
+            check("pullrequest_state_check", false, "PASSED", json!({ "state": "OPEN" })),
+            check("standard_merge_check", true, "FAILED", json!({
+                "check": { "kind": "minimum_approvals" },
+                "requirement": { "minimum_approvals": 2 }, "observed": { "approval_count": 1 } })),
+            // Failed, but the repository does not enforce it.
+            check("standard_merge_check", false, "FAILED", standard("failed_builds")),
+            check("custom_pre_merge_check", true, "FAILED", json!({
+                "check": { "name": "Code owners" }, "message": "Ada must approve.\n" })),
+            check("future_check", true, "FAILED", json!({})),
+            check("git_mergeability_check", false, "UNKNOWN", json!({})),
+        ] }));
+        let (config, server) = serve(vec![branch("squash"), checks]);
+
+        let options = merge_options_for(&config, "acme/app", 7).unwrap();
+
+        assert_eq!(options.strategies, ["merge_commit", "squash", "octopus"]);
+        assert_eq!(options.default_strategy, "squash");
+        assert_eq!(
+            options.blockers,
+            [
+                "Approvals: 1 of 2.",
+                "Code owners: Ada must approve.",
+                "Not passed: future check."
+            ]
+        );
+        assert!(options.unfinished);
+        assert_eq!(options.checks_error, None);
+        let requests = server.join().unwrap();
+        assert_eq!(
+            sent(&requests[0]).0,
+            format!(
+                "GET {ITEM}?fields=destination.branch.merge_strategies,\
+                 destination.branch.default_merge_strategy"
+            )
+        );
+        assert_eq!(
+            sent(&requests[1]).0,
+            format!("GET {ITEM}/mergeability/checks")
+        );
+
+        // Failing to read the checks is not the same as having none that block.
+        for (answer, expected) in [
+            (refusal(500, "Try later."), "Try later."),
+            (
+                ok(json!({ "values": [{ "type": "git_mergeability_check" }] })),
+                "Bitbucket returned a merge check without a result",
+            ),
+        ] {
+            let (config, _server) = serve(vec![branch("gone"), answer]);
+            let options = merge_options_for(&config, "acme/app", 7).unwrap();
+            assert_eq!(options.checks_error.as_deref(), Some(expected));
+            assert_eq!(options.default_strategy, "merge_commit");
+        }
+        let (config, _server) = serve(vec![ok(json!({ "destination": {} }))]);
+        assert!(merge_options_for(&config, "acme/app", 7).is_err());
+    }
+
+    #[test]
+    fn inbox_actions_reach_only_the_items_own_provider() {
+        let app = tempfile::tempdir().unwrap();
+        let service = crate::inbox::Service {
+            data_dir: app.path().into(),
+            cwd: app.path().into(),
+        };
+        let item = |provider: &str, number| crate::inbox::Item {
+            provider: provider.into(),
+            kind: "pr".into(),
+            repo: "acme/app".into(),
+            number,
+            project_path: "/work/app".into(),
+            ..Default::default()
+        };
+        // An invalid number ends the GitHub path before it runs `gh`.
+        assert_eq!(
+            service.action(&item("github", 0), "close").unwrap_err(),
+            "GitHub pull request number must be positive"
+        );
+        for provider in ["gitlab", "azuredevops", "linear", "jira"] {
+            let error = service.action(&item(provider, 7), "close").unwrap_err();
+            assert!(error.contains("not available"), "{provider}: {error}");
+        }
+
+        let polled = || branch_pr(app.path(), "acme/app", "topic", true).map(|pr| pr.state);
+        let (config, server) = serve(vec![
+            pr_rows(&[(7, "OPEN")]),
+            ok(pr_json("DECLINED", false)),
+            pr_rows(&[(7, "DECLINED")]),
+            refusal(400, "Already declined."),
+        ]);
+        write_config(app.path(), &config).unwrap();
+        let bitbucket = item("bitbucket", 7);
+        assert_eq!(polled().as_deref(), Some("open"));
+        let declined = service.action(&bitbucket, "close").unwrap();
+        assert_eq!(declined.status(), "Closed");
+        assert_eq!(declined.key(), bitbucket.key());
+        assert_eq!(declined.project_path, "/work/app");
+        assert_eq!(polled().as_deref(), Some("closed"), "the phone sees it");
+        assert_eq!(
+            service.action(&bitbucket, "close").unwrap_err(),
+            "Already declined."
+        );
+        // None of these is a merge, so nothing is sent.
+        for action in ["reopen", "merge", "merge:", ""] {
+            assert!(service.action(&bitbucket, action).is_err(), "{action}");
+        }
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(
+            sent(&requests[1]),
+            (format!("POST {ITEM}/decline"), json!({}))
+        );
     }
 
     /// Everything the native Inbox asks for on one 30-second refresh of a pull

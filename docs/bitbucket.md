@@ -19,8 +19,8 @@ ask about an item, or start work in a local project.
 The **Builds** tab on a pull request lists the builds Bitbucket reports for its
 head commit: Pipelines and third-party builds such as SonarCloud. It is called
 Builds rather than Checks because Bitbucket's own merge checks (such as "no
-commits behind") are a different thing, and MonoCode does not show them. Each row
-shows its result and duration and opens the build on Bitbucket.
+commits behind") are a different thing. MonoCode shows those when you merge. Each
+row shows its result and duration and opens the build on Bitbucket.
 This reads commit statuses, so it uses the `read:repository:bitbucket` scope, and
 it refreshes every 30 seconds while the tab is open.
 
@@ -44,6 +44,22 @@ branch of the repository the branch is pushed to. For a fork, that is the fork
 itself, not the repository it was forked from. Mentioning "this PR" in a first
 message, or pasting a Bitbucket pull request link, links the session to it. This
 does not work in projects opened over SSH.
+
+An open pull request can be merged, closed, converted to a draft or marked ready
+for review from the Inbox:
+
+- **Merge** offers the strategies the target branch allows, with the branch's
+  default selected. Before you confirm, MonoCode lists the merge checks that
+  block the merge, and says so when it could not read them. The source branch is
+  kept, even if the pull request was set to close it. Bitbucket writes the commit
+  message.
+- Bitbucket merges in the background, and MonoCode waits up to about a minute. If
+  there is no result by then, it says that the merge may still be running. Check
+  the pull request before you merge again.
+- **Close** declines the pull request. Bitbucket cannot reopen it.
+
+As with GitHub, new commits pushed while you review are merged too: Bitbucket has
+no way to merge only the version you looked at.
 
 **Needs attention** shows open pull requests where you are a reviewer or the
 author. Bitbucket has no cross-repository to-do feed, so this is answered per

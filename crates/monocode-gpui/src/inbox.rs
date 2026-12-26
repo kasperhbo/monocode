@@ -90,7 +90,12 @@ pub(crate) struct Inbox {
     post_error: Option<String>,
     thread_error: Option<String>,
     expanded_comments: std::collections::HashSet<String>,
+    /// GitHub's method, or `merge:<strategy>` for Bitbucket, whose strategy
+    /// stays empty until `merge_options` are read or one is chosen.
     merge_action: String,
+    /// Bitbucket only: None while not read.
+    merge_options: Option<Result<model::bitbucket::MergeOptions, String>>,
+    merge_request: u64,
     reply: Option<(String, String)>,
     generation: u64,
     detail_generation: u64,
@@ -120,6 +125,10 @@ pub(crate) struct Inbox {
     notifications: model::NotificationTracker,
     last_refresh: Instant,
     _subscriptions: Vec<Subscription>,
+}
+
+fn is_merge(action: &str) -> bool {
+    matches!(action, "merge" | "squash" | "rebase") || action.starts_with("merge:")
 }
 
 /// The inbox opens scoped to the project it was opened from.
@@ -297,6 +306,8 @@ impl Inbox {
             thread_error: None,
             expanded_comments: Default::default(),
             merge_action: "merge".into(),
+            merge_options: None,
+            merge_request: 0,
             reply: None,
             generation: 0,
             detail_generation: 0,
@@ -610,7 +621,14 @@ impl Inbox {
         self.post_error = None;
         self.thread_error = None;
         self.expanded_comments.clear();
-        self.merge_action = "merge".into();
+        self.merge_action = if self.item().is_some_and(|item| item.provider == "bitbucket") {
+            "merge:"
+        } else {
+            "merge"
+        }
+        .into();
+        self.merge_options = None;
+        self.merge_request += 1;
         self.confirm_action = None;
         self.action_error = None;
         self.action_notice = None;
@@ -999,8 +1017,57 @@ impl Inbox {
         })
         .detach();
     }
+    /// Reads the merge strategies and checks, only for an open menu or dialog.
+    fn load_merge_options(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.item() else {
+            return;
+        };
+        self.merge_options = None;
+        self.merge_request += 1;
+        let request = self.merge_request;
+        let data_dir = self.service.data_dir.clone();
+        let task = cx.background_executor().spawn(async move {
+            model::bitbucket::merge_options(&data_dir, &item.repo, item.number)
+        });
+        cx.spawn(async move |this, cx| {
+            let options = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.merge_request == request {
+                    this.set_merge_options(options);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+    /// Keeps the chosen strategy if the branch still allows it.
+    fn set_merge_options(&mut self, options: Result<model::bitbucket::MergeOptions, String>) {
+        if let Ok(options) = &options {
+            let chosen = self.merge_action.strip_prefix("merge:");
+            if !options
+                .strategies
+                .iter()
+                .any(|name| Some(name.as_str()) == chosen)
+            {
+                self.merge_action = format!("merge:{}", options.default_strategy);
+            }
+            if self.confirm_action.as_deref().is_some_and(is_merge) {
+                self.confirm_action = Some(self.merge_action.clone());
+            }
+        }
+        self.merge_options = Some(options);
+    }
+    /// Whether the open dialog can be confirmed. A Bitbucket merge waits for
+    /// its options, and is not sent when a check is known to block it.
+    fn can_confirm(&self) -> bool {
+        !self
+            .confirm_action
+            .as_deref()
+            .is_some_and(|action| action.starts_with("merge:"))
+            || matches!(&self.merge_options, Some(Ok(options)) if options.blockers.is_empty())
+    }
     fn run_action(&mut self, cx: &mut Context<Self>) {
-        if self.acting {
+        if self.acting || !self.can_confirm() {
             return;
         }
         let (Some(item), Some(action)) = (self.item(), self.confirm_action.clone()) else {
@@ -1010,7 +1077,8 @@ impl Inbox {
         self.action_error = None;
         let service = self.service.clone();
         let key = item.key();
-        let merging = matches!(action.as_str(), "merge" | "squash" | "rebase");
+        let merging = is_merge(&action);
+        let name = format!("{} #{}", item.repo, item.number);
         let task = cx
             .background_executor()
             .spawn(async move { service.action(&item, &action) });
@@ -1018,19 +1086,30 @@ impl Inbox {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.acting = false;
+                // A merge can take a minute, so another item can be open by now.
+                let shown = this.selected.as_ref() == Some(&key);
                 match result {
                     Ok(item) => {
-                        this.action_notice = (merging
-                            && !item.state.eq_ignore_ascii_case("merged"))
-                        .then(|| "Merge queued or auto-merge enabled.".into());
+                        let notice = (merging && !item.state.eq_ignore_ascii_case("merged"))
+                            .then_some(if item.provider == "bitbucket" {
+                                "Bitbucket has not confirmed the merge yet. It may still be running, so check the pull request before you merge again."
+                            } else {
+                                "Merge queued or auto-merge enabled."
+                            });
+                        if shown {
+                            this.action_notice = notice.map(Into::into);
+                            this.confirm_action = None;
+                        } else if let Some(notice) = notice {
+                            this.action_notice = Some(format!("{name}: {notice}"));
+                        }
                         if let Some(old) = this.snapshot.items.iter_mut().find(|i| i.key() == key) {
                             *old = item;
                         }
-                        this.confirm_action = None;
                         this.load_detail(false, cx);
                         this.refresh(cx);
                     }
-                    Err(error) => this.action_error = Some(error),
+                    Err(error) if shown => this.action_error = Some(error),
+                    Err(error) => this.action_notice = Some(format!("{name}: {error}")),
                 }
                 cx.notify();
             });

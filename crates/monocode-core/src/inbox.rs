@@ -1041,12 +1041,26 @@ impl Service {
         )?)
     }
     pub fn action(&self, item: &Item, action: &str) -> Result<Item, String> {
-        let mut updated: Item = convert(github::git_github_pr_action_for(
-            self.project(item),
-            &item.repo,
-            item.number,
-            action,
-        )?)?;
+        let mut updated: Item = match item.provider.as_str() {
+            "github" => convert(github::git_github_pr_action_for(
+                self.project(item),
+                &item.repo,
+                item.number,
+                action,
+            )?)?,
+            "bitbucket" => convert(bitbucket::pr_action(
+                &self.data_dir,
+                &item.repo,
+                item.number,
+                action,
+            )?)?,
+            other => {
+                return Err(format!(
+                    "Pull request actions are not available for {}",
+                    provider_label(other)
+                ))
+            }
+        };
         updated.provider = item.provider.clone();
         updated.project_path = item.project_path.clone();
         Ok(updated)

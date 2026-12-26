@@ -1,6 +1,7 @@
 # Bitbucket Cloud support
 
-Spec, 26 December 2026. Nothing here is built yet.
+Spec, 26 December 2026. Tickets 1 to 7 are implemented on this branch. The write
+actions are still untested against a real repository.
 
 ## Goal
 

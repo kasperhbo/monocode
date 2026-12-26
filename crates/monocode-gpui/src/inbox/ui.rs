@@ -6,6 +6,92 @@ use gpui::{
     rgb,
 };
 
+/// The buttons beside Merge.
+fn state_actions(item: &Item) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let open = item.state.eq_ignore_ascii_case("open");
+    // Bitbucket cannot reopen a declined pull request.
+    let reopen = item.state.eq_ignore_ascii_case("closed") && item.provider != "bitbucket";
+    [
+        (open && item.draft, "ready", "Ready for review"),
+        (open && !item.draft, "draft", "Convert to draft"),
+        (open, "close", "Close pull request"),
+        (reopen, "reopen", "Reopen pull request"),
+    ]
+    .into_iter()
+    .filter(|(show, _, _)| *show)
+    .map(|(_, action, label)| (action, label))
+}
+/// What a Bitbucket merge dialog says before anyone confirms, and whether each
+/// line is bad news.
+fn merge_notes(
+    options: Option<&Result<model::bitbucket::MergeOptions, String>>,
+) -> Vec<(String, bool)> {
+    let options = match options {
+        None => return vec![("Checking whether it can be merged…".into(), false)],
+        Some(Err(error)) => return vec![(error.clone(), true)],
+        Some(Ok(options)) => options,
+    };
+    if let Some(error) = &options.checks_error {
+        return vec![(
+            format!(
+                "MonoCode could not read the merge checks, so Bitbucket may refuse this merge. {error}"
+            ),
+            true,
+        )];
+    }
+    let mut notes = vec![];
+    if !options.blockers.is_empty() {
+        notes.push(("Bitbucket does not allow this merge yet:".into(), true));
+        notes.extend(options.blockers.iter().map(|text| (text.clone(), true)));
+    } else if options.unfinished {
+        notes.push((
+            "Some merge checks have no result yet, so Bitbucket may refuse this merge.".into(),
+            false,
+        ));
+    }
+    notes
+}
+/// Name and description of a merge method. GitHub's own three, or one of the
+/// strategies Bitbucket allows for the branch, which may be new to MonoCode.
+fn merge_method(action: &str) -> (String, &'static str) {
+    let (label, description) = match action {
+        "merge" | "merge:merge_commit" => (
+            "Create a merge commit",
+            "Add every commit to the base branch.",
+        ),
+        "squash" | "merge:squash" => ("Squash and merge", "Combine the commits into one."),
+        "rebase" => (
+            "Rebase and merge",
+            "Add the commits without a merge commit.",
+        ),
+        "merge:fast_forward" => (
+            "Fast-forward",
+            "Add the commits without a merge commit when possible.",
+        ),
+        "merge:squash_fast_forward" => (
+            "Squash, fast-forward only",
+            "Combine the commits into one, only if the branch is up to date.",
+        ),
+        "merge:rebase_fast_forward" => (
+            "Rebase and fast-forward",
+            "Rebase the commits and add them without a merge commit.",
+        ),
+        "merge:rebase_merge" => (
+            "Rebase and merge",
+            "Rebase the commits and add them with a merge commit.",
+        ),
+        _ => {
+            let name = action.trim_start_matches("merge:").replace('_', " ");
+            let mut letters = name.chars();
+            let label = letters
+                .next()
+                .map(|first| first.to_uppercase().chain(letters).collect())
+                .unwrap_or_default();
+            return (label, "");
+        }
+    };
+    (label.into(), description)
+}
 fn action(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
     plain_action(id, label).hover(|s| s.bg(content(0.07)).text_color(content(1.)))
 }
@@ -978,9 +1064,7 @@ impl Inbox {
                                     )),
                                 )
                             })
-                            .when(is_pr && item.provider == "github", |d| {
-                                d.child(self.pr_actions(&item, cx))
-                            })
+                            .when(is_pr, |d| d.child(self.pr_actions(&item, cx)))
                             .child(self.copy_link_button(&item, cx))
                             .child(
                                 icon_action(
@@ -1125,12 +1209,14 @@ impl Inbox {
         button.on_click(on_click).into_any_element()
     }
     fn pr_actions(&self, item: &Item, cx: &mut Context<Self>) -> AnyElement {
+        let bitbucket = item.provider == "bitbucket";
+        if !bitbucket && item.provider != "github" {
+            return div().into_any_element();
+        }
         let open = item.state.eq_ignore_ascii_case("open");
-        let selected = self.merge_action.clone();
-        let merge_label = match selected.as_str() {
-            "squash" => "Squash and merge",
-            "rebase" => "Rebase and merge",
-            _ => "Merge pull request",
+        let merge_label = match self.merge_action.as_str() {
+            "merge" | "merge:" => "Merge pull request".into(),
+            method => merge_method(method).0,
         };
         div()
             .flex()
@@ -1151,7 +1237,7 @@ impl Inbox {
                         .child(
                             icon_action_ink(
                                 "inbox-pr-merge",
-                                merge_label,
+                                &merge_label,
                                 "git-merge",
                                 shell_fill(),
                             )
@@ -1162,9 +1248,12 @@ impl Inbox {
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     if !this.acting {
-                                        this.confirm_action = Some(selected.clone());
+                                        this.confirm_action = Some(this.merge_action.clone());
                                         this.action_error = None;
                                         this.action_notice = None;
+                                        if bitbucket {
+                                            this.load_merge_options(cx);
+                                        }
                                         cx.notify();
                                     }
                                 },
@@ -1184,60 +1273,52 @@ impl Inbox {
                                 .border_color(shell_fill().opacity(0.2))
                                 .cursor_pointer()
                                 .child(icon("chevron-down", 12.).text_color(shell_fill()))
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     if !this.acting {
                                         this.action_menu = !this.action_menu;
+                                        if bitbucket
+                                            && this.action_menu
+                                            && !matches!(this.merge_options, Some(Ok(_)))
+                                        {
+                                            this.load_merge_options(cx);
+                                        }
                                         cx.notify();
                                     }
                                 })),
                         ),
                 )
             })
-            .children(
-                [
-                    (open && item.draft, "ready", "Ready for review"),
-                    (open && !item.draft, "draft", "Convert to draft"),
-                    (open, "close", "Close pull request"),
-                    (
-                        item.state.eq_ignore_ascii_case("closed"),
-                        "reopen",
-                        "Reopen pull request",
-                    ),
-                ]
-                .into_iter()
-                .filter(|(show, _, _)| *show)
-                .map(|(_, action_name, label)| {
-                    let anchor_ix = match action_name {
-                        "ready" => 0,
-                        "draft" => 1,
-                        "close" => 2,
-                        _ => 3,
-                    };
-                    icon_action(
-                        format!("inbox-pr-{action_name}"),
-                        label,
-                        match action_name {
-                            "draft" => "git-pull-request-draft",
-                            "close" => "git-pull-request-closed",
-                            _ => "git-pull-request",
-                        },
-                    )
-                    .relative()
-                    .child(self.pr_action_anchors[anchor_ix].probe())
-                    .border_1()
-                    .border_color(content(0.15))
-                    .px(px(12.))
-                    .when(self.acting, |d| d.opacity(0.4))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.acting {
-                            this.confirm_action = Some(action_name.into());
-                            this.action_error = None;
-                            this.action_notice = None;
-                            cx.notify();
-                        }
-                    }))
-                }),
-            )
+            .children(state_actions(item).map(|(action_name, label)| {
+                let anchor_ix = match action_name {
+                    "ready" => 0,
+                    "draft" => 1,
+                    "close" => 2,
+                    _ => 3,
+                };
+                icon_action(
+                    format!("inbox-pr-{action_name}"),
+                    label,
+                    match action_name {
+                        "draft" => "git-pull-request-draft",
+                        "close" => "git-pull-request-closed",
+                        _ => "git-pull-request",
+                    },
+                )
+                .relative()
+                .child(self.pr_action_anchors[anchor_ix].probe())
+                .border_1()
+                .border_color(content(0.15))
+                .px(px(12.))
+                .when(self.acting, |d| d.opacity(0.4))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.acting {
+                        this.confirm_action = Some(action_name.into());
+                        this.action_error = None;
+                        this.action_notice = None;
+                        cx.notify();
+                    }
+                }))
+            }))
             .when_some(self.action_notice.clone(), |d, notice| {
                 d.child(
                     div()
@@ -2639,6 +2720,22 @@ impl Inbox {
 
     fn action_menu_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let weak = cx.entity().downgrade();
+        let github = !self.merge_action.starts_with("merge:");
+        let methods = match &self.merge_options {
+            _ if github => ["merge", "squash", "rebase"].map(String::from).to_vec(),
+            Some(Ok(options)) => options
+                .strategies
+                .iter()
+                .map(|name| format!("merge:{name}"))
+                .collect(),
+            _ => vec![],
+        };
+        let note = match &self.merge_options {
+            _ if github => None,
+            None => Some("Loading merge strategies…".to_string()),
+            Some(Err(error)) => Some(error.clone()),
+            Some(Ok(_)) => None,
+        };
         popover(
             "inbox-action-menu",
             Anchor::Slot(self.action_anchor.clone()),
@@ -2651,72 +2748,60 @@ impl Inbox {
                 cx.notify();
             });
         })
-        .children(
-            [
-                (
-                    "merge",
-                    "Create a merge commit",
-                    "Add every commit to the base branch.",
-                ),
-                (
-                    "squash",
-                    "Squash and merge",
-                    "Combine the commits into one.",
-                ),
-                (
-                    "rebase",
-                    "Rebase and merge",
-                    "Add the commits without a merge commit.",
-                ),
-            ]
-            .into_iter()
-            .map(|(name, label, description)| {
-                div()
-                    .id(format!("inbox-merge-{name}"))
-                    .role(Role::MenuItemRadio)
-                    .aria_label(label)
-                    .w_full()
-                    .px(px(8.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .flex()
-                    .items_start()
-                    .gap(px(8.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(content(0.08)))
-                    .child(div().mt(px(4.)).size(px(6.)).rounded_full().bg(
-                        if self.merge_action == name {
-                            accent_color()
-                        } else {
-                            content(0.2)
-                        },
-                    ))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(content(0.9))
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(2.))
-                                    .text_size(px(11.))
-                                    .line_height(px(15.))
-                                    .text_color(content(0.45))
-                                    .child(description),
-                            ),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.merge_action = name.into();
-                        this.action_menu = false;
-                        cx.notify();
-                    }))
-            }),
-        )
+        .children(note.map(|note| {
+            div()
+                .p(px(8.))
+                .text_size(px(11.))
+                .text_color(content(0.55))
+                .child(note)
+        }))
+        .children(methods.into_iter().map(|name| {
+            let (label, description) = merge_method(&name);
+            div()
+                .id(format!("inbox-merge-{name}"))
+                .role(Role::MenuItemRadio)
+                .aria_label(label.clone())
+                .w_full()
+                .px(px(8.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .cursor_pointer()
+                .hover(|s| s.bg(content(0.08)))
+                .child(div().mt(px(4.)).size(px(6.)).rounded_full().bg(
+                    if self.merge_action == name {
+                        accent_color()
+                    } else {
+                        content(0.2)
+                    },
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(content(0.9))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .mt(px(2.))
+                                .text_size(px(11.))
+                                .line_height(px(15.))
+                                .text_color(content(0.45))
+                                .child(description),
+                        ),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.merge_action = name.clone();
+                    this.action_menu = false;
+                    cx.notify();
+                }))
+        }))
         .into_any_element()
     }
     fn action_confirmation(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2732,7 +2817,29 @@ impl Inbox {
         } else {
             format!("“{}”", details.base_ref_name)
         };
+        let merging = is_merge(&action_name);
+        let bitbucket_merge = action_name.starts_with("merge:");
+        let is_bitbucket = self.item().is_some_and(|item| item.provider == "bitbucket");
         let (title, detail, label, progress) = match action_name.as_str() {
+            _ if bitbucket_merge => {
+                let (method, description) = merge_method(&action_name);
+                let method = if method.is_empty() {
+                    String::new()
+                } else {
+                    format!("{method}. {description} ")
+                };
+                (
+                    "Merge this pull request?",
+                    format!(
+                        "{source} will be merged into {destination}. {method}The source branch is kept."
+                    ),
+                    match &self.merge_options {
+                        Some(Ok(options)) if options.checks_error.is_some() => "Merge anyway",
+                        _ => "Merge pull request",
+                    },
+                    "Merging…",
+                )
+            }
             "merge" => (
                 "Merge this pull request?",
                 format!(
@@ -2759,7 +2866,12 @@ impl Inbox {
             ),
             "close" => (
                 "Close this pull request?",
-                "The pull request will close without merging. You can reopen it later.".into(),
+                if is_bitbucket {
+                    "The pull request will be declined without merging. Bitbucket cannot reopen it."
+                } else {
+                    "The pull request will close without merging. You can reopen it later."
+                }
+                .into(),
                 "Close pull request",
                 "Closing…",
             ),
@@ -2789,6 +2901,13 @@ impl Inbox {
             "reopen" => self.pr_action_anchors[3].clone(),
             _ => self.action_anchor.clone(),
         };
+        let red = Hsla::from(rgb(0xf87171));
+        let notes = if bitbucket_merge {
+            merge_notes(self.merge_options.as_ref())
+        } else {
+            vec![]
+        };
+        let blocked = !self.can_confirm();
         let weak = cx.entity().downgrade();
         popover("inbox-pr-confirmation", Anchor::Slot(anchor))
             .width(320.)
@@ -2826,15 +2945,18 @@ impl Inbox {
                             .child(detail),
                     ),
             )
-            .when_some(self.action_error.clone(), |d, text| {
-                d.child(
-                    div()
-                        .mt(px(8.))
-                        .text_size(px(11.))
-                        .text_color(rgb(0xf87171))
-                        .child(text),
-                )
-            })
+            .children(
+                notes
+                    .into_iter()
+                    .chain(self.action_error.clone().map(|text| (text, true)))
+                    .map(|(text, bad)| {
+                        div()
+                            .mt(px(8.))
+                            .text_size(px(11.))
+                            .text_color(if bad { red } else { content(0.55) })
+                            .child(text)
+                    }),
+            )
             .child(
                 div()
                     .mt(px(12.))
@@ -2860,19 +2982,19 @@ impl Inbox {
                         .font_weight(FontWeight::MEDIUM)
                         .bg(if action_name == "close" {
                             Hsla::from(rgb(0xf43f5e)).opacity(0.2)
-                        } else if matches!(action_name.as_str(), "merge" | "squash" | "rebase") {
+                        } else if merging {
                             Hsla::from(rgb(0x10b981)).opacity(0.2)
                         } else {
                             content(1.)
                         })
                         .text_color(if action_name == "close" {
                             rgb(0xfda4af).into()
-                        } else if matches!(action_name.as_str(), "merge" | "squash" | "rebase") {
+                        } else if merging {
                             rgb(0x6ee7b7).into()
                         } else {
                             shell_fill()
                         })
-                        .when(self.acting, |d| d.opacity(0.6))
+                        .when(self.acting || blocked, |d| d.opacity(0.6))
                         .on_click(cx.listener(|this, _, _, cx| this.run_action(cx))),
                     ),
             )
@@ -3066,6 +3188,97 @@ mod tests {
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
         cx.refresh().unwrap();
         cx.run_until_parked();
+    }
+    #[test]
+    fn a_declined_bitbucket_pull_request_cannot_be_reopened() {
+        let actions = |provider: &str, state: &str, draft| {
+            state_actions(&Item {
+                provider: provider.into(),
+                state: state.into(),
+                draft,
+                ..Default::default()
+            })
+            .map(|(action, _)| action)
+            .collect::<Vec<_>>()
+        };
+        for provider in ["github", "bitbucket"] {
+            assert_eq!(actions(provider, "open", false), ["draft", "close"]);
+            assert_eq!(actions(provider, "open", true), ["ready", "close"]);
+            assert!(actions(provider, "merged", false).is_empty());
+        }
+        assert_eq!(actions("github", "closed", false), ["reopen"]);
+        assert!(actions("bitbucket", "closed", false).is_empty());
+    }
+    #[test]
+    fn merge_strategies_have_readable_names_even_when_new() {
+        assert_eq!(merge_method("squash").0, "Squash and merge");
+        assert_eq!(merge_method("merge:squash").0, "Squash and merge");
+        assert_eq!(merge_method("merge:octopus_merge").0, "Octopus merge");
+        assert_eq!(merge_method("merge:").0, "");
+    }
+    #[gpui::test]
+    fn a_bitbucket_merge_waits_for_its_checks_and_stops_at_a_blocking_one(cx: &mut TestAppContext) {
+        use model::bitbucket::MergeOptions;
+        let window = fixture(cx);
+        window
+            .update(cx, |fixture, _, cx| {
+                let github = fixture.item.clone();
+                let item = Item {
+                    provider: "bitbucket".into(),
+                    ..github.clone()
+                };
+                fixture.item = item.clone();
+                fixture.inbox.update(cx, |inbox, cx| {
+                    inbox.confirm_action = Some(inbox.merge_action.clone());
+                    assert!(inbox.can_confirm(), "GitHub has nothing to wait for");
+
+                    inbox.snapshot.items = vec![github, item.clone()];
+                    inbox.select(item.key(), cx);
+                    inbox.confirm_action = Some(inbox.merge_action.clone());
+                    assert!(!inbox.can_confirm(), "not read yet");
+                    let _ = inbox.action_confirmation(cx);
+                    inbox.run_action(cx);
+                    assert!(!inbox.acting);
+
+                    let options = MergeOptions {
+                        strategies: vec!["merge_commit".into(), "octopus".into()],
+                        default_strategy: "octopus".into(),
+                        ..Default::default()
+                    };
+                    inbox.set_merge_options(Ok(options.clone()));
+                    assert_eq!(inbox.confirm_action.as_deref(), Some("merge:octopus"));
+                    assert!(inbox.can_confirm());
+                    assert!(merge_notes(inbox.merge_options.as_ref()).is_empty());
+                    let _ = inbox.action_menu_view(cx);
+
+                    // A chosen strategy outlives the checks being read again.
+                    inbox.merge_action = "merge:merge_commit".into();
+                    inbox.set_merge_options(Ok(MergeOptions {
+                        blockers: vec!["A build failed.".into()],
+                        ..options.clone()
+                    }));
+                    assert_eq!(inbox.confirm_action.as_deref(), Some("merge:merge_commit"));
+                    assert!(!inbox.can_confirm());
+                    let notes = merge_notes(inbox.merge_options.as_ref());
+                    assert!(notes.contains(&("A build failed.".into(), true)));
+
+                    // Unread checks are said to be unread, and Bitbucket decides.
+                    inbox.set_merge_options(Ok(MergeOptions {
+                        checks_error: Some("Try later.".into()),
+                        ..options
+                    }));
+                    assert!(inbox.can_confirm());
+                    let notes = merge_notes(inbox.merge_options.as_ref());
+                    assert!(notes[0].1 && notes[0].0.contains("could not read"));
+
+                    inbox.set_merge_options(Err("Offline".into()));
+                    assert!(!inbox.can_confirm());
+                    // Declining needs no checks.
+                    inbox.confirm_action = Some("close".into());
+                    assert!(inbox.can_confirm());
+                });
+            })
+            .unwrap();
     }
     #[gpui::test]
     fn a_refresh_reads_steps_only_for_builds_that_can_have_changed(cx: &mut TestAppContext) {
