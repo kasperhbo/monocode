@@ -37,3 +37,17 @@ Recent commits use short, descriptive subjects, often prefixed `Native:` or `Mob
 ## Data & Security
 
 Optimized native builds use installed MonoCode data: back it up with the app closed and avoid concurrent conversation edits across apps. Report vulnerabilities privately through GitHub Security Advisories; see `SECURITY.md`.
+
+## Agent skills
+
+### Issue tracker
+
+Issues are tracked in GitHub Issues on `kasperhbo/monocode`, not upstream; always pass `-R kasperhbo/monocode` to `gh`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+The five default labels: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
