@@ -848,7 +848,13 @@ impl Inbox {
                                         item.provider.as_str(),
                                         "github" | "gitlab" | "azuredevops" | "bitbucket"
                                     ),
-                                |d| d.child("·").child("Unassigned"),
+                                |d| {
+                                    d.child("·").child(if item.provider == "bitbucket" {
+                                        "No reviewers"
+                                    } else {
+                                        "Unassigned"
+                                    })
+                                },
                             )
                             .when(!item.created_at.is_empty(), |d| {
                                 d.child("·")
@@ -3332,6 +3338,11 @@ mod tests {
                 })
             })
             .unwrap();
+    }
+
+    #[test]
+    fn partial_bitbucket_approval_keeps_its_count() {
+        assert_eq!(review_label("1 of 2 approved"), "1 of 2 approved");
     }
 
     #[test]

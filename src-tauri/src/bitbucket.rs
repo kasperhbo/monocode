@@ -374,8 +374,10 @@ fn bitbucket_list_work_items_for(
     } else {
         "&state=OPEN"
     };
+    // Lists leave out reviewers and participants unless asked; `next` links keep `fields`.
     let mut path = format!(
-        "/repositories/{repo_path}/pullrequests?sort=-updated_on&pagelen={page_size}{states}"
+        "/repositories/{repo_path}/pullrequests?sort=-updated_on&pagelen={page_size}{states}\
+         &fields=%2Bvalues.reviewers,%2Bvalues.participants"
     );
     if assigned_to_me {
         let query = format!(
@@ -761,7 +763,8 @@ fn parse_pr(row: &Value, repo: &str, attention_for: Option<&str>) -> Option<Bitb
                 .is_some_and(|rows| {
                     rows.iter()
                         .any(|r| string_field(r, "account_id").as_deref() == Some(account_id))
-                }) =>
+                })
+                && !has_reviewed(row, account_id) =>
         {
             "review_requested"
         }
@@ -821,26 +824,48 @@ fn parse_work_item_details(value: &Value) -> Result<BitbucketWorkItemDetails, St
     })
 }
 
-fn review_decision(pr: &Value) -> String {
-    let participants = pr
-        .get("participants")
+fn participants(pr: &Value) -> impl Iterator<Item = &Value> {
+    pr.get("participants")
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let reviewers = || {
-        participants
-            .iter()
-            .filter(|p| string_field(p, "role").as_deref() == Some("REVIEWER"))
-    };
-    if reviewers().any(|p| string_field(p, "state").as_deref() == Some("changes_requested")) {
+        .into_iter()
+        .flatten()
+}
+
+fn approved(participant: &Value) -> bool {
+    participant
+        .get("approved")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || string_field(participant, "state").as_deref() == Some("approved")
+}
+
+fn requested_changes(participant: &Value) -> bool {
+    string_field(participant, "state").as_deref() == Some("changes_requested")
+}
+
+fn has_reviewed(pr: &Value, account_id: &str) -> bool {
+    participants(pr).any(|p| {
+        p.pointer("/user/account_id").and_then(Value::as_str) == Some(account_id)
+            && (approved(p) || requested_changes(p))
+    })
+}
+
+fn review_decision(pr: &Value) -> String {
+    let reviewers: Vec<&Value> = participants(pr)
+        .filter(|p| string_field(p, "role").as_deref() == Some("REVIEWER"))
+        .collect();
+    let total = reviewers.len();
+    let approvals = reviewers.iter().filter(|p| approved(p)).count();
+    if reviewers.iter().any(|p| requested_changes(p)) {
         "CHANGES_REQUESTED".into()
-    } else if reviewers().any(|p| {
-        p.get("approved").and_then(Value::as_bool).unwrap_or(false)
-            || string_field(p, "state").as_deref() == Some("approved")
-    }) {
-        "APPROVED".into()
-    } else {
+    } else if total == 0 {
         String::new()
+    } else if approvals == total {
+        "APPROVED".into()
+    } else if approvals > 0 {
+        format!("{approvals} of {total} approved")
+    } else {
+        "REVIEW_REQUIRED".into()
     }
 }
 
@@ -1484,6 +1509,26 @@ mod tests {
     }
 
     #[test]
+    fn review_is_requested_until_you_approve_or_request_changes() {
+        let reason = |mine: Value, other: Value| {
+            let row = json!({ "id": 7, "author": { "account_id": "a1" },
+                "reviewers": [{ "account_id": "me" }, { "account_id": "b2" }],
+                "participants": [
+                    { "role": "REVIEWER", "user": { "account_id": "me" },
+                      "approved": mine == "approved", "state": mine },
+                    { "role": "REVIEWER", "user": { "account_id": "b2" },
+                      "approved": other == "approved", "state": other }
+                ] });
+            parse_pr(&row, "acme/app", Some("me"))
+                .unwrap()
+                .attention_reason
+        };
+        assert_eq!(reason(Value::Null, json!("approved")), "review_requested");
+        assert_eq!(reason(json!("approved"), Value::Null), "");
+        assert_eq!(reason(json!("changes_requested"), Value::Null), "");
+    }
+
+    #[test]
     fn derives_review_decision_from_participants() {
         let pr = |participants: Value| {
             json!({ "author": { "nickname": "ann" },
@@ -1508,6 +1553,18 @@ mod tests {
             parse_work_item_details(&pr(json!([{ "role": "PARTICIPANT", "approved": true }])))
                 .unwrap();
         assert_eq!(author_only.review_decision, "");
+        let partial = parse_work_item_details(&pr(json!([
+            { "role": "REVIEWER", "approved": true, "state": "approved" },
+            { "role": "REVIEWER", "approved": false, "state": null },
+            { "role": "PARTICIPANT", "approved": true, "state": "approved" }
+        ])))
+        .unwrap();
+        assert_eq!(partial.review_decision, "1 of 2 approved");
+        let waiting = parse_work_item_details(&pr(
+            json!([{ "role": "REVIEWER", "approved": false, "state": null }]),
+        ))
+        .unwrap();
+        assert_eq!(waiting.review_decision, "REVIEW_REQUIRED");
     }
 
     #[test]
@@ -1680,6 +1737,10 @@ mod tests {
         assert!(line.contains("pagelen=50"), "{line}");
         assert!(!line.contains("pagelen=100"), "{line}");
         assert!(line.contains("state=OPEN&state=MERGED"), "{line}");
+        assert!(
+            line.contains("&fields=%2Bvalues.reviewers,%2Bvalues.participants&q="),
+            "{line}"
+        );
         assert!(
             line.contains(&format!(
                 "q={}",

@@ -134,6 +134,17 @@ describe("InboxDetail layout", () => {
     expect(body).not.toContain("Unassigned");
   });
 
+  it("says a Bitbucket pull request has no reviewers", () => {
+    const bitbucket = renderDetail(item({ kind: "pr", provider: "bitbucket" }));
+    expect(bitbucket).toContain("No reviewers");
+    expect(bitbucket).not.toContain("Unassigned");
+    for (const provider of ["github", "gitlab", "azuredevops"] as const) {
+      const markup = renderDetail(item({ kind: "pr", provider }));
+      expect(markup).toContain("Unassigned");
+      expect(markup).not.toContain("No reviewers");
+    }
+  });
+
   it("keeps pull request tabs in the pinned header", () => {
     const markup = renderDetail(item({ kind: "pr" }));
     const headerIndex = markup.indexOf("data-inbox-detail-header");

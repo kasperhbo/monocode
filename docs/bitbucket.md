@@ -33,7 +33,12 @@ create a new token with the scope and reconnect. Builds from other services
 
 **Needs attention** shows open pull requests where you are a reviewer or the
 author. Bitbucket has no cross-repository to-do feed, so this is answered per
-repository for the projects you have open.
+repository for the projects you have open. A pull request says **Review
+requested** until you approve it or request changes.
+
+The approval label counts reviewers only: **Changes requested** if any reviewer
+asked for changes, otherwise **Approved**, **1 of 2 approved** or **Review
+required**.
 
 Only pull requests are supported: Atlassian removed the Bitbucket issue tracker,
 including its API, in August 2026. Long comment threads show the latest 100

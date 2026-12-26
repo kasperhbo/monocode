@@ -2869,7 +2869,7 @@ export function InboxDetail({
                         ))}
                       </span>
                     ) : (
-                      <span>Unassigned</span>
+                      <span>{bitbucket ? "No reviewers" : "Unassigned"}</span>
                     )}
                   </>
                 ) : null}

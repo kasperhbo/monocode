@@ -599,7 +599,8 @@ export function githubReviewDecisionLabel(decision: string): string {
     case "REVIEW_REQUIRED":
       return "Review required";
     default:
-      return "";
+      // Bitbucket sends partial approval as ready-made text.
+      return /^\d+ of \d+ approved$/.test(decision) ? decision : "";
   }
 }
 
