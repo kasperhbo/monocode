@@ -1359,6 +1359,11 @@ mod tests {
     }
     #[test]
     fn file_links_resolve_relative_paths_and_line_locations() {
+        // Paths compare by component, so either separator matches on Windows.
+        let file_location = |raw: &str, cwd: &str| {
+            let (path, location) = file_location(raw, cwd);
+            (std::path::PathBuf::from(path), location)
+        };
         assert_eq!(
             file_location("src/../main.rs:12:4", "/project"),
             ("/project/main.rs".into(), Some((12, 4)))

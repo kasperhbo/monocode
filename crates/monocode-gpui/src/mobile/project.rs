@@ -867,7 +867,8 @@ mod tests {
     #[test]
     fn existing_worktrees_are_listed_and_resolve_to_their_own_root() {
         let dir = Temp::new("worktree-parity");
-        let root = &dir.0;
+        // Git refuses the verbatim paths that Windows canonicalizes to.
+        let root = Path::new(dir.0.to_str().unwrap().trim_start_matches(r"\\?\"));
         run_git(root, &["init", "-q"]);
         run_git(root, &["commit", "--allow-empty", "-qm", "init"]);
         let linked = root.join("linked");
@@ -884,7 +885,7 @@ mod tests {
         let result = worktrees(root).unwrap();
         assert_eq!(
             result["worktrees"],
-            json!([{ "path": linked, "name": "feature/mobile" }])
+            json!([{ "path": linked.to_str().unwrap().replace('\\', "/"), "name": "feature/mobile" }])
         );
         assert_eq!(resolve_root(root, linked.to_str()).unwrap(), linked);
         let mut branches = HashMap::new();

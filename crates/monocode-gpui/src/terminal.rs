@@ -195,8 +195,8 @@ fn spawn(cwd: &str, size: GridSize, id: u64) -> Spawned {
         cell_width: 8,
         cell_height: 16,
     };
-    let mut master_fd = -1;
-    let mut shell_pid = 0;
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let (mut master_fd, mut shell_pid) = (-1, 0);
     let sender = match tty::new(&options, window, id) {
         Ok(pty) => {
             #[cfg(unix)]
@@ -1455,6 +1455,7 @@ impl Terminal {
         agent_cli(self.foreground.as_deref()?)
     }
 }
+#[cfg(any(unix, test))]
 fn is_shell_name(name: &str) -> bool {
     matches!(
         name,
@@ -1675,8 +1676,10 @@ mod tests {
         };
         let spawned = spawn(&dir, size, 1);
         let sender = spawned.sender.expect("the shell started");
+        #[cfg(unix)]
         assert!(spawned.shell_pid > 1);
-        let _ = sender.send(Msg::Input(Cow::Borrowed(b"printf 'mono%scode\\n' -\r")));
+        // Works in Unix shells and PowerShell; the typed line itself does not match.
+        let _ = sender.send(Msg::Input(Cow::Borrowed(b"echo \"mono$(echo -)code\"\r")));
         let screen = || {
             let term = spawned.term.lock();
             let grid = term.grid();
@@ -1690,7 +1693,8 @@ mod tests {
                 .join("\n")
         };
         let mut seen = false;
-        for _ in 0..250 {
+        // PowerShell with a profile can take several seconds to start.
+        for _ in 0..1500 {
             std::thread::sleep(Duration::from_millis(20));
             if screen().contains("mono-code") {
                 seen = true;

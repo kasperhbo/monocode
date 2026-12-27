@@ -1067,12 +1067,10 @@ mod file_link_tests {
             panic!()
         };
         assert_eq!(runs[0].text, "source");
-        assert_eq!(runs[0].style.link.as_deref(), Some("/project/main.rs:5:1"));
+        let link = |run: &InlineRun| run.style.link.as_ref().map(|link| link.replace('\\', "/"));
+        assert_eq!(link(&runs[0]).as_deref(), Some("/project/main.rs:5:1"));
         assert_eq!(runs[1].text, "src/lib.rs");
-        assert_eq!(
-            runs[1].style.link.as_deref(),
-            Some("/project/docs/src/lib.rs")
-        );
+        assert_eq!(link(&runs[1]).as_deref(), Some("/project/docs/src/lib.rs"));
         assert_eq!(runs[2].style.link.as_deref(), Some("https://example.com"));
     }
 }
