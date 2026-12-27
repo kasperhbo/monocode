@@ -306,6 +306,16 @@ impl Shell {
                             cx,
                         );
                     }
+                    inbox::Event::SwitchBranch {
+                        cwd,
+                        item,
+                        pull_request,
+                    } => this.switch_to_pull_request(
+                        cwd.clone(),
+                        item.as_ref().clone(),
+                        pull_request.as_ref().clone(),
+                        cx,
+                    ),
                     inbox::Event::ItemsChanged(items) => {
                         this.inbox_automation_events(items.clone(), cx)
                     }
@@ -525,6 +535,58 @@ impl Shell {
         })
         .detach();
     }
+
+    /// Check out a pull request's source branch in the project folder itself.
+    fn switch_to_pull_request(
+        &mut self,
+        cwd: std::path::PathBuf,
+        item: monocode_core::inbox::Item,
+        details: monocode_core::inbox::Details,
+        cx: &mut Context<Self>,
+    ) {
+        use monocode_core::git::checkout_root;
+        let store = self.store.clone();
+        let work = cx.background_executor().spawn({
+            let cwd = cwd.clone();
+            async move {
+                if !cwd.is_dir() {
+                    return Err("Choose a project folder before switching to this branch".into());
+                }
+                let data_dir = locked(&store)?.data_dir().map(Into::into);
+                let service = monocode_core::inbox::Service {
+                    data_dir: data_dir.unwrap_or_default(),
+                    cwd,
+                };
+                service.switch_to_pull_request(&item, &details)
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let notice = result.as_ref().ok().map(|branch| {
+                    let name = cwd.file_name().unwrap_or(cwd.as_os_str());
+                    format!("{} is now on {branch}.", name.to_string_lossy())
+                });
+                if let Some(inbox) = &this.inbox {
+                    inbox.update(cx, |inbox, cx| inbox.switched(notice, cx));
+                }
+                if let Err(error) = result {
+                    this.error = Some(error);
+                }
+                // Also after an error, which can come from the last step.
+                this.git.update(cx, |git, cx| git.changed(cx));
+                let root = checkout_root(&cwd);
+                for (id, view) in &this.sessions {
+                    let copy = this.session_working_copy(*id, cx);
+                    if checkout_root(std::path::Path::new(copy)) == root {
+                        view.update(cx, |view, cx| view.refresh_git(cx));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }
 
 /// The session for an Inbox item, on the source branch of `pull_request`.
@@ -661,6 +723,30 @@ mod tests {
             Some("topic")
         );
         assert_eq!(create("here"), None, "the project has it checked out");
+
+        // The project itself is not switched under a turn that works in it.
+        git(&project, &["push", "origin", "here:other"]);
+        let mut switch = || {
+            window
+                .update(cx, |shell, _, cx| {
+                    shell.error = None;
+                    let details = details("other", false);
+                    shell.switch_to_pull_request(project.clone(), item.clone(), details, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let error = window
+                .read_with(cx, |shell, _| shell.error.clone())
+                .unwrap();
+            let current = monocode_core::git::snapshot(&project).unwrap().current;
+            (error, current.unwrap())
+        };
+        let turn = monocode_core::git::checkout_lock(&project).read();
+        let (error, current) = switch();
+        drop(turn);
+        assert!(error.unwrap().contains("A session is working"));
+        assert_eq!(current, "here");
+        assert_eq!(switch(), (None, "other".into()));
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -37,6 +37,12 @@ pub(crate) enum Event {
         /// has checked out.
         pull_request: Option<Box<Details>>,
     },
+    /// Check out this pull request's source branch in `cwd` itself.
+    SwitchBranch {
+        cwd: PathBuf,
+        item: Box<Item>,
+        pull_request: Box<Details>,
+    },
     ItemsChanged(Vec<Item>),
 }
 
@@ -121,6 +127,8 @@ pub(crate) struct Inbox {
     start_project: PathBuf,
     /// Until the shell has opened or refused the session asked for.
     starting: bool,
+    /// Until the shell has switched the project's branch or refused to.
+    switching: bool,
     project_picker: bool,
     project_anchor: AnchorSlot,
     action_menu: bool,
@@ -335,6 +343,7 @@ impl Inbox {
             connect_error: None,
             start_project: cwd,
             starting: false,
+            switching: false,
             project_picker: false,
             project_anchor: AnchorSlot::default(),
             action_menu: false,
@@ -872,10 +881,29 @@ impl Inbox {
             .unwrap_or_else(|| self.start_project.clone())
     }
     fn can_start(&self) -> bool {
-        !self.detail_loading && self.details.is_some() && !self.starting
+        !self.detail_loading && self.details.is_some() && !self.starting && !self.switching
     }
     pub(crate) fn started(&mut self, cx: &mut Context<Self>) {
         self.starting = false;
+        cx.notify();
+    }
+    fn switch_branch(&mut self, cx: &mut Context<Self>) {
+        if let (true, Some(item), Some(details)) =
+            (self.can_start(), self.item(), self.details.clone())
+        {
+            self.switching = true;
+            self.action_notice = None;
+            cx.emit(Event::SwitchBranch {
+                cwd: self.document_cwd(),
+                item: Box::new(item),
+                pull_request: Box::new(details),
+            });
+            cx.notify();
+        }
+    }
+    pub(crate) fn switched(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
+        self.switching = false;
+        self.action_notice = notice;
         cx.notify();
     }
     fn start(&mut self, cx: &mut Context<Self>) {

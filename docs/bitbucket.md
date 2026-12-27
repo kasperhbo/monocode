@@ -23,6 +23,12 @@ your commits. Pull requests from a fork cannot be opened this way, because
 Bitbucket does not offer their code through the target repository. Neither can
 those in projects opened over SSH.
 
+**Switch to branch** checks the same branch out in the project folder itself,
+with the same limits. Your uncommitted changes come along, and the switch is
+refused when it would overwrite them or a file that Git ignores, when a session
+is working in the folder, or when another working copy has the branch checked
+out.
+
 The **Builds** tab on a pull request lists the builds Bitbucket reports for its
 head commit: Pipelines and third-party builds such as SonarCloud. It is called
 Builds rather than Checks because Bitbucket's own merge checks (such as "no

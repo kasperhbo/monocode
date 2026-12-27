@@ -1786,7 +1786,7 @@ impl Conversation {
             }
         });
     }
-    fn refresh_git(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_git(&mut self, cx: &mut Context<Self>) {
         self.sync_review(cx);
         self.load_git(cx);
     }
