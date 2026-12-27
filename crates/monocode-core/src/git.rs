@@ -493,6 +493,15 @@ pub fn checkout_lock(path: &Path) -> &'static RwLock<()> {
         // Never freed: there is one for each working copy used since the start.
         .or_insert_with(|| Box::leak(Box::default()))
 }
+/// Bring the checked out branch up to a pull request's commits, only ever
+/// forward. Uncommitted changes in the way refuse it, and are not stashed.
+fn fast_forward(cwd: &Path, fetched: &str) -> Result<(), String> {
+    git(
+        cwd,
+        &["merge", "--ff-only", "--no-autostash", "--quiet", fetched],
+    )
+    .map(drop)
+}
 /// Check out `branch` in `cwd` itself, with at least a pull request's commits.
 /// Git refuses when this would overwrite uncommitted changes.
 pub fn switch_to_pull_request(
@@ -501,7 +510,7 @@ pub fn switch_to_pull_request(
     source: &str,
     branch: &str,
 ) -> Result<(), String> {
-    let (fetched, exists, behind) = fetch_pull_request(cwd, remote, source, branch)?;
+    let (fetched, exists, _) = fetch_pull_request(cwd, remote, source, branch)?;
     let _alone = checkout_lock(cwd).try_write().map_err(|_| {
         "A session is working in this project folder. Stop it or let it finish, then switch the branch."
     })?;
@@ -521,16 +530,19 @@ pub fn switch_to_pull_request(
     if !stay {
         switch(&["switch", "--", branch])?;
     }
-    if behind {
-        // Only ever forward, also when the branch changed since it was compared.
-        if let Err(error) = git(cwd, &["merge", "--ff-only", "--quiet", &fetched]) {
-            if !stay {
-                let _ = git(cwd, &["checkout", "--quiet", "-"]);
-            }
-            return Err(error);
+    // Also when it was not behind: it can have changed since it was compared.
+    let Err(error) = fast_forward(cwd, &fetched) else {
+        return Ok(());
+    };
+    if !stay {
+        let _ = git(cwd, &["checkout", "--quiet", "-"]);
+        if is_current() {
+            return Err(format!(
+                "{error}\nThe project is now on {branch}, without the pull request's latest commits."
+            ));
         }
     }
-    Ok(())
+    Err(error)
 }
 /// The path of a working copy of `branch` with at least a pull request's
 /// commits, which are `source` on `remote`: the one that has the branch
@@ -556,11 +568,7 @@ pub fn pull_request_worktree(
         None => create_project_worktree(cwd, branch, Some(&fetched), exists)?,
     };
     if behind {
-        // Git refuses when this would overwrite uncommitted changes.
-        git(
-            Path::new(&tree.path),
-            &["merge", "--ff-only", "--quiet", &fetched],
-        )?;
+        fast_forward(Path::new(&tree.path), &fetched)?;
     }
     if !exists {
         track_pull_request(cwd, branch, &fetched);
@@ -840,6 +848,8 @@ mod tests {
             git(&clone, &["config", "user.email", "native@example.invalid"]).unwrap();
             git(&clone, &["config", "commit.gpgsign", "false"]).unwrap();
             git(&clone, &["config", "core.autocrlf", "false"]).unwrap();
+            // It would report a success with the edits in conflict.
+            git(&clone, &["config", "merge.autoStash", "true"]).unwrap();
         }
         git(&author, &["switch", "-C", "main"]).unwrap();
         commit(&author, "base");

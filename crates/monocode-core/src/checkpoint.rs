@@ -153,6 +153,8 @@ impl Store {
         relative: Option<&str>,
     ) -> Result<CheckpointStatus, String> {
         validate_id(session_id, "session")?;
+        // Not onto another branch than the one the turn worked on.
+        let _checkout = crate::git::checkout_lock(Path::new(cwd)).read();
         Ok(self
             .undo_turn(session_id, cwd, relative)?
             .unwrap_or_default())
