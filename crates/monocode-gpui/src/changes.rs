@@ -785,6 +785,7 @@ impl Changes {
         let message = self.message.read(cx).content.to_string();
         let amend = self.amend.is_some();
         let pr = create_pr.then(|| self.text_harness(cx));
+        let cwd = self.cwd.clone();
         self.run_git(
             if create_pr { "pr" } else { "commit" }.into(),
             move |path| {
@@ -795,27 +796,32 @@ impl Changes {
                 Ok(())
             },
             move |this, window, cx| {
-                this.amend = None;
-                this.message
-                    .update(cx, |m, cx| m.set_text(String::new(), cx));
+                // The panel can show another checkout, with its own draft, by now.
+                if this.cwd == cwd {
+                    this.amend = None;
+                    this.message
+                        .update(cx, |m, cx| m.set_text(String::new(), cx));
+                }
                 if let Some(harness) = pr {
-                    this.open_created_pr(harness, window, cx);
+                    this.open_created_pr(cwd, harness, window, cx);
                 }
             },
             window,
             cx,
         );
     }
-    /// generatePrContent, `scm::pr_create`, then the browser.
+    /// generatePrContent, `scm::pr_create`, then the browser. `cwd` is the
+    /// checkout that was pushed, not the one the panel shows now.
     fn open_created_pr(
         &mut self,
+        cwd: String,
         harness: Option<TextHarness>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.busy = Some("pr".into());
         cx.notify();
-        let cwd = PathBuf::from(&self.cwd);
+        let cwd = PathBuf::from(cwd);
         let data_dir = self.data_dir.clone();
         let work = cx
             .background_executor()
@@ -857,6 +863,7 @@ impl Changes {
             )
         });
         let harness = self.text_harness(cx);
+        let cwd = self.cwd.clone();
         cx.spawn_in(window, async move |this, cx| {
             if let Some(question) = question {
                 let Ok(ask) = this.update_in(cx, |_, window, cx| {
@@ -869,16 +876,20 @@ impl Changes {
                 }
             }
             let _ = this.update_in(cx, |this, window, cx| {
+                // The question was about the checkout shown when it was asked.
+                if this.cwd != cwd {
+                    return;
+                }
                 if ahead {
                     this.run_git(
                         "pr".into(),
                         |path| scm::push(&path),
-                        move |this, window, cx| this.open_created_pr(harness, window, cx),
+                        move |this, window, cx| this.open_created_pr(cwd, harness, window, cx),
                         window,
                         cx,
                     );
                 } else {
-                    this.open_created_pr(harness, window, cx);
+                    this.open_created_pr(cwd, harness, window, cx);
                 }
             });
         })
@@ -2020,6 +2031,71 @@ mod tests {
                 assert_eq!(request, changes.pr_request);
             })
             .unwrap();
+    }
+    #[gpui::test]
+    fn a_finished_commit_keeps_the_draft_of_the_checkout_shown_by_then(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let repo = std::env::temp_dir().join(format!(
+            "monocode-commit-draft-{}",
+            monocode_core::mono::new_id()
+        ));
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        git(&["init", "-q"]);
+        for (key, value) in [
+            ("user.name", "Test"),
+            ("user.email", "test@example.invalid"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&["config", key, value]);
+        }
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git(&["add", "."]);
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                let git = cx.new(|cx| ProjectGit::new(repo.to_string_lossy().into_owned(), cx));
+                cx.new(|cx| Changes::new(git, window, cx))
+            })
+            .unwrap()
+        });
+        window
+            .update(cx, |changes, window, cx| {
+                changes.index_changed(cx);
+                changes
+                    .message
+                    .update(cx, |m, cx| m.set_text("Add a".into(), cx));
+                changes.commit_now(false, false, window, cx);
+                changes
+                    .git
+                    .update(cx, |git, cx| git.set_project("~".into(), cx));
+            })
+            .unwrap();
+        window
+            .update(cx, |changes, _, cx| {
+                assert_eq!(changes.cwd, "~");
+                changes
+                    .message
+                    .update(cx, |m, cx| m.set_text("Other draft".into(), cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |changes, _, cx| {
+                assert!(changes.busy.is_none());
+                assert_eq!(changes.message.read(cx).content.as_ref(), "Other draft");
+            })
+            .unwrap();
+        assert_eq!(git(&["log", "-1", "--format=%s"]).trim(), "Add a");
+        let _ = std::fs::remove_dir_all(repo);
     }
     fn f(relative: &str, status: &str) -> ChangedFile {
         ChangedFile {

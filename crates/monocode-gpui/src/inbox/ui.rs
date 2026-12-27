@@ -2959,7 +2959,12 @@ impl Inbox {
         };
         let blocked = !self.can_confirm();
         let weak = cx.entity().downgrade();
-        popover("inbox-pr-confirmation", Anchor::Slot(anchor))
+        let mut dialog = popover("inbox-pr-confirmation", Anchor::Slot(anchor));
+        if self.acting {
+            // It stays open for up to a minute, and must not block the window.
+            dialog = dialog.allow_outside_press();
+        }
+        dialog
             .width(320.)
             .gap(5.)
             .padding(12.)
@@ -3399,6 +3404,67 @@ mod tests {
                 });
             })
             .unwrap();
+    }
+    #[gpui::test]
+    fn a_running_action_leaves_the_window_usable_and_its_failure_is_shown(cx: &mut TestAppContext) {
+        let inbox = fixture(cx)
+            .update(cx, |fixture, _, _| fixture.inbox.clone())
+            .unwrap();
+        let started = std::rc::Rc::new(std::cell::Cell::new(0));
+        cx.update(|cx| {
+            let started = started.clone();
+            cx.subscribe(&inbox, move |_, event: &Event, _| {
+                if matches!(event, Event::StartSession { .. }) {
+                    started.set(started.get() + 1);
+                }
+            })
+            .detach();
+        });
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, _| inbox.clone())
+                .unwrap()
+        });
+        inbox.update(cx, |inbox, _| {
+            inbox.details.as_mut().unwrap().head_ref_name = "topic".into();
+            inbox.confirm_action = Some("close".into());
+            inbox.acting = true;
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        let button = visual.debug_bounds("inbox-send-agent").unwrap();
+        visual.simulate_click(button.center(), gpui::Modifiers::default());
+        assert_eq!(started.get(), 1, "the dialog swallowed the click");
+
+        inbox.update(cx, |inbox, cx| {
+            let item = Item {
+                provider: "bitbucket".into(),
+                repo: "acme/app".into(),
+                ..inbox.snapshot.items[0].clone()
+            };
+            let other = Item {
+                number: 8,
+                ..item.clone()
+            };
+            inbox.snapshot.items = vec![item.clone(), other.clone()];
+            inbox.acting = false;
+            // Keeps the list as it is: a refresh waits for the running one.
+            inbox.loading = true;
+            inbox.select(item.key(), cx);
+            inbox.confirm_action = Some("close".into());
+            inbox.run_action(cx);
+            // Going to another item and back closes the dialog.
+            inbox.select(other.key(), cx);
+            inbox.select(item.key(), cx);
+        });
+        cx.run_until_parked();
+        inbox.read_with(cx, |inbox, _| {
+            assert!(!inbox.acting && inbox.refresh_queued);
+            assert_eq!(
+                inbox.action_notice.as_deref(),
+                Some("acme/app #7: Connect Bitbucket in Settings")
+            );
+        });
     }
     #[gpui::test]
     fn a_refresh_reads_steps_only_for_builds_that_can_have_changed(cx: &mut TestAppContext) {

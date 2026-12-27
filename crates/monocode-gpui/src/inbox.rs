@@ -1130,11 +1130,14 @@ impl Inbox {
                             *old = item;
                         }
                         this.load_detail(false, cx);
-                        this.refresh(cx);
                     }
-                    Err(error) if shown => this.action_error = Some(error),
+                    Err(error) if shown && this.confirm_action.is_some() => {
+                        this.action_error = Some(error);
+                    }
                     Err(error) => this.action_notice = Some(format!("{name}: {error}")),
                 }
+                // Also after an error: it may have been done when its answer was lost.
+                this.refresh(cx);
                 cx.notify();
             });
         })

@@ -683,6 +683,9 @@ fn blocker_text(row: &Value) -> String {
     };
     let (check, kind) = (text("/type"), text("/check/kind"));
     match (check, kind) {
+        ("pullrequest_state_check", _) if text("/state") == "DRAFT" => {
+            "The pull request is a draft.".into()
+        }
         ("pullrequest_state_check", _) => {
             "The pull request is not open, or is already in a merge queue.".into()
         }
@@ -1760,7 +1763,14 @@ fn error_text(body: &str) -> Option<String> {
     let fields = error.get("fields").and_then(Value::as_object);
     for (field, reasons) in fields.into_iter().flatten() {
         for reason in reasons.as_array().into_iter().flatten() {
-            lines.extend(reason.as_str().map(|reason| format!("{field}: {reason}")));
+            let Some(reason) = reason.as_str() else {
+                continue;
+            };
+            // The message often repeats a field's reason word for word.
+            let line = format!("{field}: {reason}");
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
         }
     }
     lines.retain(|line| !line.is_empty());
@@ -2500,6 +2510,15 @@ mod tests {
                  source: This field is required.\nsource: Not found.",
             ),
             (
+                (
+                    400,
+                    vec![],
+                    error(json!({ "message": "source: branch not found: topic",
+                        "fields": { "source": ["branch not found: topic"] } })),
+                ),
+                "source: branch not found: topic",
+            ),
+            (
                 (403, vec![], error(json!({ "message": "Read-only." }))),
                 "Bitbucket denied access: Read-only.",
             ),
@@ -2935,6 +2954,7 @@ mod tests {
                 "check": { "name": "Code owners" }, "message": "Ada must approve.\n" })),
             check("future_check", true, "FAILED", json!({})),
             check("git_mergeability_check", false, "UNKNOWN", json!({})),
+            check("pullrequest_state_check", true, "FAILED", json!({ "state": "DRAFT" })),
         ] }));
         let (config, server) = serve(vec![branch("squash"), checks]);
 
@@ -2947,7 +2967,8 @@ mod tests {
             [
                 "Approvals: 1 of 2.",
                 "Code owners: Ada must approve.",
-                "Not passed: future check."
+                "Not passed: future check.",
+                "The pull request is a draft."
             ]
         );
         assert!(options.unfinished);
