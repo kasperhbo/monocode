@@ -544,26 +544,11 @@ impl Shell {
         details: monocode_core::inbox::Details,
         cx: &mut Context<Self>,
     ) {
-        let folder = cwd.to_string_lossy().into_owned();
-        let sessions = move |this: &Self, cx: &App| {
-            this.sessions
-                .iter()
-                .filter(|(id, _)| {
-                    let copy = this.session_working_copy(**id, cx);
-                    monocode_core::files::is_equal_or_inside(copy, &folder)
-                })
-                .map(|(_, view)| view.clone())
-                .collect::<Vec<_>>()
-        };
-        // Like the composer's branch picker: not under a running turn.
-        let busy = sessions(self, cx).iter().any(|view| view.read(cx).busy);
+        use monocode_core::git::checkout_root;
         let store = self.store.clone();
         let work = cx.background_executor().spawn({
             let cwd = cwd.clone();
             async move {
-                if busy {
-                    return Err("A session is working in this project folder. Stop it or let it finish, then switch the branch.".to_owned());
-                }
                 if !cwd.is_dir() {
                     return Err("Choose a project folder before switching to this branch".into());
                 }
@@ -585,14 +570,17 @@ impl Shell {
                 if let Some(inbox) = &this.inbox {
                     inbox.update(cx, |inbox, cx| inbox.switched(notice, cx));
                 }
-                match result {
-                    Ok(_) => {
-                        this.git.update(cx, |git, cx| git.changed(cx));
-                        for view in sessions(this, cx) {
-                            view.update(cx, |view, cx| view.refresh_git(cx));
-                        }
+                if let Err(error) = result {
+                    this.error = Some(error);
+                }
+                // Also after an error, which can come from the last step.
+                this.git.update(cx, |git, cx| git.changed(cx));
+                let root = checkout_root(&cwd);
+                for (id, view) in &this.sessions {
+                    let copy = this.session_working_copy(*id, cx);
+                    if checkout_root(std::path::Path::new(copy)) == root {
+                        view.update(cx, |view, cx| view.refresh_git(cx));
                     }
-                    Err(error) => this.error = Some(error),
                 }
                 cx.notify();
             });
@@ -736,19 +724,12 @@ mod tests {
         );
         assert_eq!(create("here"), None, "the project has it checked out");
 
-        // Switching the project itself waits for a session that works in it.
+        // The project itself is not switched under a turn that works in it.
         git(&project, &["push", "origin", "here:other"]);
-        let (session, _) =
-            create_inbox_session(&store, "claude", &cwd, &item, None, Default::default()).unwrap();
-        let mut switch = |busy: bool| {
+        let mut switch = || {
             window
                 .update(cx, |shell, _, cx| {
                     shell.error = None;
-                    if !shell.sessions.contains_key(&session.id) {
-                        shell.add(session.clone(), cx);
-                    }
-                    let view = shell.ensure_session(session.id, cx).unwrap();
-                    view.update(cx, |view, _| view.busy = busy);
                     let details = details("other", false);
                     shell.switch_to_pull_request(project.clone(), item.clone(), details, cx);
                 })
@@ -760,10 +741,12 @@ mod tests {
             let current = monocode_core::git::snapshot(&project).unwrap().current;
             (error, current.unwrap())
         };
-        let (error, current) = switch(true);
+        let turn = monocode_core::git::checkout_lock(&project).read();
+        let (error, current) = switch();
+        drop(turn);
         assert!(error.unwrap().contains("A session is working"));
         assert_eq!(current, "here");
-        assert_eq!(switch(false), (None, "other".into()));
+        assert_eq!(switch(), (None, "other".into()));
         let _ = std::fs::remove_dir_all(root);
     }
 }

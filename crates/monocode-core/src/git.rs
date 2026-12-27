@@ -5,8 +5,10 @@ mod remote;
 pub mod report;
 use serde::Deserialize;
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     process::Command,
+    sync::{LazyLock, Mutex, PoisonError, RwLock},
 };
 
 #[derive(Clone, Debug, Deserialize)]
@@ -465,10 +467,31 @@ fn fetch_pull_request(
     }
     Ok((fetched, exists, behind))
 }
-/// Only so a new branch can be pulled: a single-branch clone cannot track it.
+/// Only so a new branch can be pulled. A single-branch clone cannot track it,
+/// and a fork's has no upstream: its commits are not on a remote branch here.
 fn track_pull_request(cwd: &Path, branch: &str, fetched: &str) {
     let upstream = format!("--set-upstream-to={fetched}");
     let _ = git(cwd, &["branch", &upstream, "--", branch]);
+}
+/// The top folder of the working copy that has `path`, with aliases resolved.
+pub fn checkout_root(path: &Path) -> PathBuf {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    path.ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .unwrap_or(&path)
+        .to_owned()
+}
+/// The lock of the working copy that has `path`. Turns share it while they run,
+/// and switching to another branch needs it alone.
+pub fn checkout_lock(path: &Path) -> &'static RwLock<()> {
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, &'static RwLock<()>>>> =
+        LazyLock::new(Default::default);
+    LOCKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(checkout_root(path))
+        // Never freed: there is one for each working copy used since the start.
+        .or_insert_with(|| Box::leak(Box::default()))
 }
 /// Check out `branch` in `cwd` itself, with at least a pull request's commits.
 /// Git refuses when this would overwrite uncommitted changes.
@@ -479,26 +502,33 @@ pub fn switch_to_pull_request(
     branch: &str,
 ) -> Result<(), String> {
     let (fetched, exists, behind) = fetch_pull_request(cwd, remote, source, branch)?;
-    let current =
-        git(cwd, &["symbolic-ref", "--short", "HEAD"]).is_ok_and(|name| name.trim() == branch);
-    // Older Git versions let `-C` move a branch under another working copy.
-    if let Some(tree) = worktrees(cwd)?
-        .into_iter()
-        .find(|tree| !current && tree.branch.as_deref() == Some(branch))
-    {
-        return Err(format!(
-            "{branch} is already checked out in {}. Open the pull request in a new session to work there.",
-            tree.path
-        ));
-    }
-    if exists && !behind {
-        git(cwd, &["switch", "--", branch])?;
-    } else {
-        // One step, so a refusal leaves both the branch and the files alone.
-        git(cwd, &["switch", "--no-track", "-C", branch, "--", &fetched])?;
-    }
+    let _alone = checkout_lock(cwd).try_write().map_err(|_| {
+        "A session is working in this project folder. Stop it or let it finish, then switch the branch."
+    })?;
+    let local = format!("refs/heads/{branch}");
+    let is_current = || git(cwd, &["symbolic-ref", "HEAD"]).is_ok_and(|head| head.trim() == local);
+    // A failing post-checkout hook fails the command after the switch is done.
+    let switch = |args: &[&str]| match git(cwd, args) {
+        Err(error) if !is_current() => Err(error),
+        _ => Ok(()),
+    };
     if !exists {
+        switch(&["switch", "--no-track", "-c", branch, "--", &fetched])?;
         track_pull_request(cwd, branch, &fetched);
+        return Ok(());
+    }
+    let stay = is_current();
+    if !stay {
+        switch(&["switch", "--", branch])?;
+    }
+    if behind {
+        // Only ever forward, also when the branch changed since it was compared.
+        if let Err(error) = git(cwd, &["merge", "--ff-only", "--quiet", &fetched]) {
+            if !stay {
+                let _ = git(cwd, &["checkout", "--quiet", "-"]);
+            }
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -973,9 +1003,68 @@ mod tests {
         let path = open_feature(&project).unwrap();
         let opened = head(Path::new(&path));
         let error = switch().unwrap_err();
-        assert!(error.contains("already checked out in"), "{error}");
+        assert!(
+            error.contains(&path),
+            "another working copy has it: {error}"
+        );
         assert_eq!(head(Path::new(&path)), opened);
         assert_eq!(head(&project), before);
+
+        git(&project, &["checkout", "--", "base"]).unwrap();
+        git(&project, &["worktree", "remove", &path]).unwrap();
+        std::fs::create_dir(project.join("folder")).unwrap();
+        let turn = checkout_lock(&project.join("folder")).read();
+        assert!(switch().unwrap_err().contains("A session is working"));
+        assert_eq!(snapshot(&project).unwrap().current.as_deref(), Some("main"));
+        drop(turn);
+        switch().unwrap();
+        assert_eq!(head(&project), opened);
+    }
+
+    #[test]
+    fn switching_to_a_pull_request_knows_where_it_is() {
+        let temp = tempfile::tempdir().unwrap();
+        let (author, project) = pull_request_repo(temp.path());
+        let switch = || switch_to_pull_request(&project, "origin", "refs/heads/feat/x", "feat/x");
+        let hook = project.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(git(&project, &["switch", "-c", "probe"]).is_err());
+        switch().unwrap();
+        assert_eq!(head(&project), head(&author));
+        let upstream = ["rev-parse", "--abbrev-ref", "feat/x@{upstream}"];
+        assert_eq!(git(&project, &upstream).unwrap().trim(), "origin/feat/x");
+
+        // A tag of the same name makes the short name ambiguous. The refused
+        // update must not leave the branch it was already on.
+        git(&project, &["update-ref", "refs/tags/feat/x", "HEAD"]).unwrap();
+        std::fs::write(author.join("base"), "theirs\n").unwrap();
+        git(&author, &["commit", "-a", "-m", "theirs"]).unwrap();
+        git(&author, &["push", "origin", "feat/x"]).unwrap();
+        std::fs::write(project.join("base"), "unsaved\n").unwrap();
+        assert!(switch().is_err());
+        assert_eq!(
+            git(&project, &["symbolic-ref", "HEAD"]).unwrap().trim(),
+            "refs/heads/feat/x"
+        );
+    }
+
+    #[test]
+    fn a_working_copy_is_known_from_any_folder_in_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, project) = pull_request_repo(temp.path());
+        let tree = PathBuf::from(open_feature(&project).unwrap());
+        for root in [&project, &tree] {
+            let nested = root.join("a/b");
+            std::fs::create_dir_all(&nested).unwrap();
+            assert_eq!(checkout_root(&nested), std::fs::canonicalize(root).unwrap());
+        }
+        assert_ne!(checkout_root(&project), checkout_root(&tree));
     }
 
     #[test]

@@ -145,6 +145,8 @@ fn run_turn_using(
     // SessionReview's recorded turn: its project and id, once the baseline is taken.
     let mut checkpoint: Option<(String, String)> = None;
     let mut created_worktree = None;
+    // Until the turn is recorded, nothing switches the branch it works on.
+    let mut _checkout = None;
     let mut context = locked(&store)
         .ok()
         .and_then(|s| s.context_usage(summary.id).ok().flatten())
@@ -314,6 +316,8 @@ fn run_turn_using(
                 },
             )?;
         }
+        let cwd = settings.worktree_cwd.as_deref().unwrap_or(&summary.cwd);
+        _checkout = Some(monocode_core::git::checkout_lock(std::path::Path::new(cwd)).read());
         if let Some(source) = settings.pending_provider_switch.take() {
             // The turn's first step: the outgoing model's recap can take a while.
             let mut transfer = monocode_core::tool::ToolCall::new(
@@ -1198,5 +1202,44 @@ mod edited_paths_tests {
             ),
         ];
         assert_eq!(edited_paths(&rows), ["/repo/a.rs", "relative.rs"]);
+    }
+}
+
+#[cfg(test)]
+mod checkout_tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_keeps_its_working_copy_on_the_same_branch_until_it_ends() {
+        let root = std::env::temp_dir().join(format!(
+            "monocode-turn-checkout-{}",
+            monocode_core::mono::new_id()
+        ));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let summary = store.create("codex", root.to_str().unwrap()).unwrap();
+        let lock = monocode_core::git::checkout_lock(&root);
+        let (updates, receive) = async_channel::unbounded();
+        let (_controls, control_rx) = std::sync::mpsc::channel();
+        let mut held = false;
+        run_turn_using(
+            TurnInput {
+                summary,
+                prompt: "Hello".into(),
+                settings: Settings::default(),
+            },
+            control_rx,
+            Arc::new(Mutex::new(store)),
+            Arc::new(AtomicBool::new(false)),
+            updates,
+            |_| {
+                held = lock.try_write().is_err();
+                None
+            },
+        );
+        assert!(held, "the turn did not reach the provider with the lock");
+        assert!(lock.try_write().is_ok());
+        drop(receive);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
