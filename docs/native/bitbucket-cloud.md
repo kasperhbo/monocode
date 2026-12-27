@@ -1,7 +1,7 @@
 # Bitbucket Cloud support
 
-Spec, 26 December 2026. Tickets 1 to 7 are implemented on this branch. The write
-actions are still untested against a real repository.
+Spec, 26 December 2026. Tickets 1 to 7 are implemented. On 27 December they were
+tried against a real repository, see "What was checked".
 
 ## Goal
 
@@ -87,9 +87,9 @@ and 6 and 7 go beyond it. All of them need ticket 1 except ticket 3, and ticket
   until it is clear what v2 supports.
 - **Tokens expire** after at most one year. MonoCode then reports an invalid
   token until the user connects again.
-- **Write actions are untested.** Posting a comment, creating, merging and
-  declining were read from the API description only, because they change shared
-  pull requests. They need a test repository.
+- **Some merges were never seen live.** A merge that waits in a merge queue, and
+  one that is blocked by required approvals or builds, are tested with a local
+  stand-in server only.
 
 ## What was checked
 
@@ -104,7 +104,20 @@ On 26 December 2026, with read-only requests to `api.bitbucket.org`:
   pipeline link that #828 recognizes are in use.
 - Merge strategies and merge checks are returned as described in ticket 7.
 
+On 27 December 2026, with the native app's own code and a private test
+repository:
+
+- Creating a pull request, a comment, "Convert to draft", "Ready for review" and
+  declining work, and the title and description survive a draft change.
+- All six merge strategies work and keep the source branch. Bitbucket accepts a
+  merge with an empty answer and finishes it later, and MonoCode waited for that.
+- A merge conflict and a draft are named as the reason that a merge is blocked.
+- A second pull request for the same branch, one without changes, one for a
+  missing branch and a second decline are refused with Bitbucket's own reason.
+- The steps of a running and a finished pipeline are shown.
+- A pull request's branch opens in a new worktree.
+
 The request limit comes from
 [Atlassian's documentation](https://support.atlassian.com/bitbucket-cloud/docs/api-request-limits/).
 Statements about how MonoCode and #828 behave come from reading the code (#828 at
-`1c9a5fc5`) and its check results. Neither was run.
+`1c9a5fc5`) and its check results. Neither was run before 27 December.
