@@ -1057,6 +1057,24 @@ impl Inbox {
                                     },
                                 )),
                             )
+                            .when(is_pr, |d| {
+                                d.child(
+                                    action(
+                                        "inbox-switch-branch",
+                                        if self.switching {
+                                            "Switching…"
+                                        } else {
+                                            "Switch to branch"
+                                        },
+                                    )
+                                    .debug_selector(|| "inbox-switch-branch".into())
+                                    .px(px(12.))
+                                    .border_1()
+                                    .border_color(content(0.15))
+                                    .when(!self.can_start(), |d| d.opacity(0.4))
+                                    .on_click(cx.listener(|this, _, _, cx| this.switch_branch(cx))),
+                                )
+                            })
                             .when(item.project_path.is_empty(), |d| {
                                 d.child(
                                     icon_action(
@@ -1099,6 +1117,15 @@ impl Inbox {
                                 }),
                             ),
                     )
+                    .when_some(self.action_notice.clone(), |d, notice| {
+                        d.child(
+                            div()
+                                .debug_selector(|| "inbox-action-notice".into())
+                                .text_size(px(11.))
+                                .text_color(content(0.55))
+                                .child(notice),
+                        )
+                    })
                     .when(is_pr, |d| {
                         d.child(
                             div()
@@ -1331,14 +1358,6 @@ impl Inbox {
                     }
                 }))
             }))
-            .when_some(self.action_notice.clone(), |d, notice| {
-                d.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(content(0.55))
-                        .child(notice),
-                )
-            })
             .into_any_element()
     }
 
@@ -3404,6 +3423,55 @@ mod tests {
                 });
             })
             .unwrap();
+    }
+    #[gpui::test]
+    fn switching_to_a_pull_requests_branch_asks_once_and_says_where_it_is(cx: &mut TestAppContext) {
+        let inbox = fixture(cx)
+            .update(cx, |fixture, _, _| fixture.inbox.clone())
+            .unwrap();
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        cx.update(|cx| {
+            let asked = asked.clone();
+            cx.subscribe(&inbox, move |_, event: &Event, _| {
+                if let Event::SwitchBranch {
+                    cwd, pull_request, ..
+                } = event
+                {
+                    asked
+                        .borrow_mut()
+                        .push((cwd.clone(), pull_request.head_ref_name.clone()));
+                }
+            })
+            .detach();
+        });
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, _| inbox.clone())
+                .unwrap()
+        });
+        // GitLab has no merge or draft actions here, but it can switch.
+        inbox.update(cx, |inbox, _| {
+            inbox.snapshot.items[0].provider = "gitlab".into();
+            inbox.selected = Some(inbox.snapshot.items[0].key());
+            inbox.details.as_mut().unwrap().head_ref_name = "topic".into();
+        });
+        for _ in 0..2 {
+            cx.refresh().unwrap();
+            cx.run_until_parked();
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            let button = visual.debug_bounds("inbox-switch-branch").unwrap();
+            visual.simulate_click(button.center(), gpui::Modifiers::default());
+        }
+        let project = PathBuf::from("/private/tmp/inbox-regression");
+        assert_eq!(*asked.borrow(), [(project, "topic".into())]);
+        inbox.update(cx, |inbox, cx| {
+            assert!(!inbox.can_start());
+            inbox.switched(Some("app is now on topic.".into()), cx);
+            assert!(inbox.can_start());
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        assert!(visual.debug_bounds("inbox-action-notice").is_some());
     }
     #[gpui::test]
     fn a_running_action_leaves_the_window_usable_and_its_failure_is_shown(cx: &mut TestAppContext) {

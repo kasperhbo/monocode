@@ -918,6 +918,23 @@ impl Service {
     }
     /// The path of a working copy on a pull request's source branch.
     pub fn pull_request_worktree(&self, item: &Item, details: &Details) -> Result<String, String> {
+        let (remote, source, branch) = self.pull_request_source(item, details)?;
+        crate::git::pull_request_worktree(self.project(item), &remote, &source, &branch)
+    }
+    /// Check out a pull request's source branch in the project itself, and
+    /// return the branch.
+    pub fn switch_to_pull_request(&self, item: &Item, details: &Details) -> Result<String, String> {
+        let (remote, source, branch) = self.pull_request_source(item, details)?;
+        crate::git::switch_to_pull_request(self.project(item), &remote, &source, &branch)?;
+        Ok(branch)
+    }
+    /// The remote that has a pull request's commits, their ref on it, and the
+    /// local branch for them.
+    fn pull_request_source(
+        &self,
+        item: &Item,
+        details: &Details,
+    ) -> Result<(String, String, String), String> {
         let project = self.project(item);
         let label = provider_label(&item.provider);
         // A fork gets a branch of its own: it often calls its branch `main`.
@@ -964,7 +981,7 @@ impl Service {
                     item.repo
                 )
             })?;
-        crate::git::pull_request_worktree(project, remote, &source, branch)
+        Ok((remote.to_owned(), source, branch.to_owned()))
     }
     fn project<'a>(&'a self, item: &'a Item) -> &'a Path {
         if item.project_path.is_empty() {
@@ -1413,6 +1430,18 @@ mod notification_tests {
                 .unwrap_err()
                 .contains("comes from a fork"));
         }
+        git(&project, &["push", "upstream", "main:refs/heads/other"]);
+        let mut item = item(8, "bitbucket");
+        item.repo = "acme/app".into();
+        let details = Details {
+            head_ref_name: "other".into(),
+            ..Details::default()
+        };
+        assert_eq!(
+            service.switch_to_pull_request(&item, &details).as_deref(),
+            Ok("other")
+        );
+        assert_eq!(branch(&project.to_string_lossy()), "other");
         assert!(open("bitbucket", "acme/other", false)
             .unwrap_err()
             .contains("no Bitbucket remote for acme/other"));
