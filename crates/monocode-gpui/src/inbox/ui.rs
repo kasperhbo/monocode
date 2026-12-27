@@ -1341,14 +1341,18 @@ impl Inbox {
     ) -> AnyElement {
         let nested = matches!(style, CommentStyle::Reply);
         let timeline = matches!(style, CommentStyle::Timeline);
-        let has_body = !comment.body.trim().is_empty();
-        let has_replies = !nested && !comment.replies.is_empty();
+        let collapsible = !nested && comment.resolved;
+        let collapsed = collapsible && !self.opened_threads.contains(&comment.id);
+        let has_body = !collapsed && !comment.body.trim().is_empty();
+        let has_replies = !collapsed && !nested && !comment.replies.is_empty();
         let author = if comment.author.is_empty() {
             "ghost"
         } else {
             &comment.author
         };
-        let reply_id = if item.provider == "linear" {
+        let reply_id = if collapsed {
+            String::new()
+        } else if item.provider == "linear" {
             comment.id.clone()
         } else if item.provider == "github" {
             comment.thread_id.clone()
@@ -1442,6 +1446,35 @@ impl Inbox {
                         }
                     }),
                 )
+            })
+            .when(collapsible, |d| {
+                let id = comment.id.clone();
+                d.child("·").child(
+                    action(
+                        format!("inbox-thread-{}", comment.id),
+                        if collapsed {
+                            "Show thread"
+                        } else {
+                            "Hide thread"
+                        },
+                    )
+                    .debug_selector(|| "inbox-thread-toggle".into())
+                    .aria_expanded(!collapsed)
+                    .h_auto()
+                    .px_0()
+                    .text_color(content(0.5))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        toggle(&mut this.opened_threads, id.clone());
+                        this.summary_scroll.remeasure();
+                        cx.notify();
+                    })),
+                )
+            })
+            .when(collapsed && !comment.replies.is_empty(), |d| {
+                d.child("·").child(match comment.replies.len() {
+                    1 => "1 reply".into(),
+                    count => format!("{count} replies"),
+                })
             })
             .when(!reply_id.is_empty(), |d| {
                 let name = author.to_string();
@@ -1574,6 +1607,11 @@ impl Inbox {
         let Some(thread) = &self.thread else {
             return;
         };
+        // Reopened on the provider: collapse again the next time it is resolved.
+        self.opened_threads.retain(|id| {
+            let mut comments = thread.comments.iter();
+            comments.any(|comment| comment.resolved && comment.id == *id)
+        });
         let timeline = self
             .item()
             .is_some_and(|item| item.kind == "pr" && item.provider == "github");
@@ -3506,6 +3544,79 @@ mod tests {
                 })
             })
             .unwrap();
+    }
+    #[gpui::test]
+    fn resolved_threads_stay_collapsed_until_opened(cx: &mut TestAppContext) {
+        let window = fixture(cx);
+        // Reads the thread again, with its first comment resolved or not.
+        let refresh = |resolved: bool, cx: &mut TestAppContext| {
+            window
+                .update(cx, |fixture, _, cx| {
+                    fixture.inbox.update(cx, |inbox, cx| {
+                        let thread = inbox.thread.as_mut().unwrap();
+                        thread.comments.truncate(2);
+                        thread.comments[0].resolved = resolved;
+                        thread.comments[0].replies = vec![model::Comment {
+                            id: "reply".into(),
+                            body: "Done".into(),
+                            ..Default::default()
+                        }];
+                        let mut comments = thread.comments.clone();
+                        comments.extend(thread.comments[0].replies.clone());
+                        inbox.comments = comments
+                            .into_iter()
+                            .map(|comment| {
+                                let body = comment.body.clone();
+                                let doc = cx.new(|cx| {
+                                    document::InboxDocument::new(body, PathBuf::from("/repo"), cx)
+                                });
+                                (comment, doc)
+                            })
+                            .collect();
+                        inbox.rebuild_activity();
+                    })
+                })
+                .unwrap();
+            draw(window, cx);
+        };
+        // Which of the thread's body, its reply and the next comment are laid out.
+        let shown = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |fixture, _, cx| {
+                    let inbox = fixture.inbox.read(cx);
+                    ["comment-0", "reply", "comment-1"].map(|id| {
+                        let (_, doc) = inbox.comments.iter().find(|(c, _)| c.id == id).unwrap();
+                        doc.read(cx).measured_rows() > 0
+                    })
+                })
+                .unwrap()
+        };
+        let click_toggle = |cx: &mut TestAppContext| {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            let toggle = visual.debug_bounds("inbox-thread-toggle").unwrap();
+            visual.simulate_click(toggle.center(), gpui::Modifiers::default());
+            draw(window, cx);
+        };
+
+        refresh(false, cx);
+        assert_eq!(shown(cx), [true, true, true], "unresolved is untouched");
+
+        refresh(true, cx);
+        assert_eq!(shown(cx), [false, false, true]);
+        click_toggle(cx);
+        assert_eq!(shown(cx), [true, true, true]);
+        window
+            .update(cx, |fixture, _, cx| {
+                let inbox = fixture.inbox.read(cx);
+                assert!(inbox.expanded_comments.is_empty(), "the body stays clamped");
+            })
+            .unwrap();
+        refresh(true, cx);
+        assert_eq!(shown(cx), [true, true, true], "a refresh keeps it open");
+
+        refresh(false, cx);
+        refresh(true, cx);
+        assert_eq!(shown(cx), [false, false, true], "resolved again");
     }
     #[gpui::test]
     fn linear_team_filters_hide_cached_issues_before_refresh(cx: &mut TestAppContext) {

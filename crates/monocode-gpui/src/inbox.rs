@@ -90,6 +90,8 @@ pub(crate) struct Inbox {
     post_error: Option<String>,
     thread_error: Option<String>,
     expanded_comments: std::collections::HashSet<String>,
+    /// Resolved threads the user opened; the rest show only their header.
+    opened_threads: Vec<String>,
     /// GitHub's method, or `merge:<strategy>` for Bitbucket, whose strategy
     /// stays empty until `merge_options` are read or one is chosen.
     merge_action: String,
@@ -305,6 +307,7 @@ impl Inbox {
             post_error: None,
             thread_error: None,
             expanded_comments: Default::default(),
+            opened_threads: vec![],
             merge_action: "merge".into(),
             merge_options: None,
             merge_request: 0,
@@ -621,6 +624,7 @@ impl Inbox {
         self.post_error = None;
         self.thread_error = None;
         self.expanded_comments.clear();
+        self.opened_threads.clear();
         self.merge_action = if self.item().is_some_and(|item| item.provider == "bitbucket") {
             "merge:"
         } else {
