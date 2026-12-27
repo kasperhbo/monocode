@@ -299,7 +299,8 @@ pub struct WorkItem {
     pub url: String,
 }
 
-/// parseGithubWorkItemUrl: the first github.com issue or pull request URL.
+/// parseGithubWorkItemUrl: the first github.com issue or pull request URL, or
+/// bitbucket.org pull request URL.
 pub fn parse_github_work_item(text: &str) -> Option<WorkItem> {
     let name = |s: &str| {
         !s.is_empty()
@@ -307,20 +308,25 @@ pub fn parse_github_work_item(text: &str) -> Option<WorkItem> {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
     };
     let lower = text.to_ascii_lowercase();
-    for (start, _) in lower.match_indices("github.com/") {
+    for (start, _) in lower.match_indices("://") {
         let scheme = &lower[..start];
-        if !(scheme.ends_with("https://") || scheme.ends_with("http://")) {
+        if !(scheme.ends_with("https") || scheme.ends_with("http")) {
             continue;
         }
-        let mut parts = text[start + "github.com/".len()..].splitn(4, '/');
-        let (Some(owner), Some(repo), Some(kind), Some(rest)) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
+        let mut parts = text[start + "://".len()..].splitn(5, '/');
+        let (Some(host), Some(owner), Some(repo), Some(path), Some(rest)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
             continue;
         };
-        let kind = match kind.to_ascii_lowercase().as_str() {
-            "pull" => "pr",
-            "issues" => "issue",
+        let (host, path) = (host.to_ascii_lowercase(), path.to_ascii_lowercase());
+        let kind = match (host.as_str(), path.as_str()) {
+            ("github.com", "pull") | ("bitbucket.org", "pull-requests") => "pr",
+            ("github.com", "issues") => "issue",
             _ => continue,
         };
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
@@ -333,10 +339,7 @@ pub fn parse_github_work_item(text: &str) -> Option<WorkItem> {
             continue;
         };
         let repo = format!("{owner}/{repo}");
-        let url = format!(
-            "https://github.com/{repo}/{}/{number}",
-            if kind == "pr" { "pull" } else { "issues" }
-        );
+        let url = format!("https://{host}/{repo}/{path}/{number}");
         return Some(WorkItem {
             kind: kind.into(),
             repo,
@@ -386,13 +389,14 @@ fn references_current_pr(message: &str) -> bool {
     RE.is_match(message)
 }
 
-/// resolveLinkedWorkItem: a first message's explicit GitHub context, as one
+/// resolveLinkedWorkItem: a first message's explicit work item, as one
 /// stable identity. A URL wins; then a numbered reference (or the title
 /// model's hint) in the working copy's repository; then "this PR", meaning
 /// the current branch's pull request. Lookups that fail link nothing.
 pub fn resolve_work_item(
     message: &str,
     cwd: &Path,
+    data_dir: Option<&Path>,
     generated: Option<&crate::session_title::WorkItemHint>,
 ) -> Option<WorkItem> {
     if let Some(item) = parse_github_work_item(message) {
@@ -421,7 +425,7 @@ pub fn resolve_work_item(
     if !references_current_pr(message) {
         return None;
     }
-    let pr = crate::scm::pr_status(cwd).ok()??;
+    let pr = crate::scm::pr_status(cwd, data_dir, false).ok()??;
     let number = u64::try_from(pr.number).ok().filter(|&n| n > 0)?;
     let repo = parse_github_work_item(&pr.url)
         .map(|item| item.repo)
@@ -557,12 +561,45 @@ mod tests {
                 .url,
             "https://github.com/a/b/issues/7"
         );
+        for tail in [
+            "",
+            "/",
+            "/fix-it/diff",
+            "?tab=diff",
+            "#comment-5",
+            ". Thanks",
+        ] {
+            let text = format!("see https://Bitbucket.org/acme/my.app/pull-requests/12{tail}");
+            assert_eq!(
+                parse_github_work_item(&text),
+                Some(WorkItem {
+                    kind: "pr".into(),
+                    repo: "acme/my.app".into(),
+                    number: 12,
+                    url: "https://bitbucket.org/acme/my.app/pull-requests/12".into(),
+                }),
+                "{text}"
+            );
+        }
+        let both = "https://bitbucket.org/a/b/pull-requests/1 or https://github.com/c/d/pull/2";
+        assert_eq!(parse_github_work_item(both).unwrap().repo, "a/b");
         for bad in [
             "https://github.com/acme/app/pull/0",
             "https://github.com/acme/app/commit/1",
             "https://github.com/acme/app/pull/12abc",
             "github.com/acme/app/pull/1",
             "https://gitlab.com/acme/app/pull/1",
+            "https://github.com/acme/app/pull-requests/1",
+            "https://bitbucket.org/acme/app/pull-requests/0",
+            "https://bitbucket.org/acme/app/pull-requests/12abc",
+            "https://bitbucket.org/acme/app/pull/1",
+            "https://bitbucket.org/acme/app/issues/1",
+            "https://bitbucket.org/acme/pull-requests/1",
+            "bitbucket.org/acme/app/pull-requests/1",
+            "https://bitbucket.org.evil.test/acme/app/pull-requests/1",
+            "https://bitbucket.org@evil.test/acme/app/pull-requests/1",
+            "https://me@bitbucket.org/acme/app/pull-requests/1",
+            "https://evil.test/bitbucket.org/acme/app/pull-requests/1",
         ] {
             assert_eq!(parse_github_work_item(bad), None, "{bad}");
         }
@@ -580,12 +617,13 @@ mod tests {
             resolve_work_item(
                 "hey lets review this pr\n\nhttps://github.com/acme/app/pull/1142 its for the native one",
                 none,
+                None,
                 Some(&hint),
             )
             .map(|item| (item.kind, item.repo, item.number)),
             Some(("pr".into(), "acme/app".into(), 1142))
         );
-        assert_eq!(resolve_work_item("Fix the sidebar", none, None), None);
+        assert_eq!(resolve_work_item("Fix the sidebar", none, None, None), None);
 
         assert_eq!(
             explicit_work_item_hint("look at PR #42 please"),

@@ -140,6 +140,13 @@ describe("githubReviewDecisionLabel", () => {
     );
     expect(githubReviewDecisionLabel("")).toBe("");
   });
+
+  it("keeps Bitbucket's partial approval and hides unknown values", () => {
+    expect(githubReviewDecisionLabel("1 of 2 approved")).toBe(
+      "1 of 2 approved",
+    );
+    expect(githubReviewDecisionLabel("SOMETHING_NEW")).toBe("");
+  });
 });
 
 describe("githubReviewStateLabel", () => {

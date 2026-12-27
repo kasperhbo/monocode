@@ -11,6 +11,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::files::remote as remote_workspace;
+use crate::inbox::bitbucket;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -354,12 +355,18 @@ pub fn range_context(cwd: &Path) -> Result<RangeContext, String> {
     })
 }
 
-/// Latest pull request for the current branch, if `gh` can see one.
-pub fn pr_status(cwd: &Path) -> Result<Option<Pr>, String> {
+/// Latest pull request for the current branch: from Bitbucket when MonoCode
+/// pushes there, else if `gh` can see one. `data_dir` holds the Bitbucket
+/// sign-in. `polled` callers may get a Bitbucket answer up to a minute old.
+pub fn pr_status(cwd: &Path, data_dir: Option<&Path>, polled: bool) -> Result<Option<Pr>, String> {
     if remote_workspace::is_remote(cwd) {
         return remote_workspace::command("git_pr_status", json!({"cwd":cwd}));
     }
-    Ok(pr_status_for(&expand_home(cwd)))
+    let root = expand_home(cwd);
+    if let Some((repo, branch)) = bitbucket_push_target(&root) {
+        return Ok(data_dir.and_then(|dir| bitbucket::branch_pr(dir, &repo, &branch, polled)));
+    }
+    Ok(pr_status_for(&root))
 }
 
 /// The working copy's GitHub `owner/name`, via `gh` (Tauri's git_github_repo).
@@ -370,13 +377,15 @@ pub fn github_repo(cwd: &Path) -> Result<String, String> {
     github_repo_for(&expand_home(cwd))
 }
 
-/// Create a GitHub pull request with `gh` and return its URL.
+/// Create a pull request and return its URL: on Bitbucket when MonoCode pushes
+/// there, else with `gh`. `data_dir` holds the Bitbucket sign-in.
 pub fn pr_create(
     cwd: &Path,
     title: &str,
     body: &str,
     base: &str,
     head: &str,
+    data_dir: Option<&Path>,
 ) -> Result<String, String> {
     if remote_workspace::is_remote(cwd) {
         return remote_workspace::command(
@@ -388,6 +397,10 @@ pub fn pr_create(
     let title = title.trim();
     if title.is_empty() {
         return Err("Pull request title cannot be empty".into());
+    }
+    if let Some((repo, _)) = bitbucket_push_target(&root) {
+        let dir = data_dir.ok_or("Connect Bitbucket in Settings")?;
+        return bitbucket::create_pr(dir, &repo, title, body.trim(), base.trim(), head.trim());
     }
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1003,6 +1016,25 @@ fn push_for(root: &Path) -> Result<(), String> {
     git_checked(root, &["push", "-u", &remote, "HEAD"])
 }
 
+/// The Bitbucket repository `push_for` pushes the current branch to, and the
+/// branch. None when any of its URLs is elsewhere, such as a GitHub remote
+/// that mirrors to Bitbucket.
+fn bitbucket_push_target(root: &Path) -> Option<(String, String)> {
+    let branch = git_head_branch(root)?;
+    let remote = if git_stdout(root, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_some() {
+        let head = format!("refs/heads/{branch}");
+        git_stdout(
+            root,
+            &["for-each-ref", "--format=%(push:remotename)", &head],
+        )?
+    } else {
+        git_remote_name(root)?
+    };
+    let urls = git_stdout(root, &["remote", "get-url", "--push", "--all", &remote])?;
+    let repos: Option<Vec<_>> = urls.lines().map(bitbucket::repo_from_remote).collect();
+    Some((repos?.into_iter().next()?, branch))
+}
+
 fn pr_status_for(root: &Path) -> Option<Pr> {
     let branch = git_branch(root)?;
     let repo = github_repo_for(root).ok()?;
@@ -1173,7 +1205,7 @@ fn git_cmd_for_args(args: &[&str]) -> Command {
     git_cmd_for_args_with_path(args, shell::gui_search_path)
 }
 
-fn git_checked(root: &Path, args: &[&str]) -> Result<(), String> {
+pub(crate) fn git_checked(root: &Path, args: &[&str]) -> Result<(), String> {
     let mut cmd = git_cmd_for_args(args);
     let output = cmd
         .arg("--no-pager")

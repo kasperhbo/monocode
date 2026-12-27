@@ -161,7 +161,9 @@ export function InboxComments({
           ? "GitLab"
           : provider === "azuredevops"
             ? "ADO"
-            : "GitHub";
+            : provider === "bitbucket"
+              ? "Bitbucket"
+              : "GitHub";
 
   return (
     <section className="flex flex-col gap-3 border-t border-stroke pt-5">
@@ -369,9 +371,16 @@ function InboxComment({
     comment.resolved ? "Resolved" : "",
     time,
   ].filter((part) => part.length > 0);
-  const hasBody = comment.body.trim().length > 0;
-  const hasReplies = !nested && comment.replies.length > 0;
+  const [opened, setOpened] = useState(false);
+  // Reopened on the provider: collapse again the next time it is resolved.
+  if (opened && !comment.resolved) setOpened(false);
+  const collapsible = !nested && comment.resolved;
+  const collapsed = collapsible && !opened;
+  const replyCount = comment.replies.length;
+  const hasBody = !collapsed && comment.body.trim().length > 0;
+  const hasReplies = !collapsed && !nested && replyCount > 0;
   const canReply =
+    !collapsed &&
     onReply != null &&
     (replyMode === "parent" ||
       (replyMode === "thread" && (comment.threadId ?? "").trim().length > 0));
@@ -410,7 +419,9 @@ function InboxComment({
                         ? "Open on GitLab"
                         : provider === "azuredevops"
                           ? "Open on ADO"
-                          : "Open on GitHub"
+                          : provider === "bitbucket"
+                            ? "Open on Bitbucket"
+                            : "Open on GitHub"
                 }
                 onClick={() => void openUrl(comment.url)}
                 className="hover:text-content"
@@ -434,6 +445,25 @@ function InboxComment({
             )}
           </span>
         ))}
+        {collapsible ? (
+          <span className="flex items-center gap-2">
+            <span aria-hidden>·</span>
+            <button
+              type="button"
+              aria-expanded={opened}
+              onClick={() => setOpened(!opened)}
+              className="hover:text-content"
+            >
+              {opened ? "Hide thread" : "Show thread"}
+            </button>
+          </span>
+        ) : null}
+        {collapsed && replyCount > 0 ? (
+          <span className="flex items-center gap-2">
+            <span aria-hidden>·</span>
+            {replyCount === 1 ? "1 reply" : `${replyCount} replies`}
+          </span>
+        ) : null}
         {canReply ? (
           <span className="flex items-center gap-2">
             <span aria-hidden>·</span>

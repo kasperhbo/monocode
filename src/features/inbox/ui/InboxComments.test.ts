@@ -98,3 +98,82 @@ describe("InboxComments timeline", () => {
     act(() => root.unmount());
   });
 });
+
+describe("InboxComments resolved threads", () => {
+  it("collapses them to their header until opened, across refreshes", () => {
+    (
+      globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+    ).IS_REACT_ACT_ENVIRONMENT = true;
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    const at = "2026-10-03T09:00:00Z";
+    const text = () => container.textContent ?? "";
+    const toggle = () =>
+      container.querySelector<HTMLButtonElement>("button[aria-expanded]");
+    const show = (resolved: boolean, timeline: boolean) =>
+      act(() =>
+        root.render(
+          createElement(InboxComments, {
+            // Every render gets new objects, as a refresh does.
+            thread: {
+              truncated: false,
+              comments: [
+                { ...comment("Open question", at), threadId: "open" },
+                {
+                  ...comment("Guard the retry", at),
+                  path: "src/retry.ts",
+                  line: 12,
+                  threadId: "guard",
+                  resolved,
+                  replies: [comment("Done", at), comment("Thanks", at)],
+                },
+              ],
+              commits: timeline ? [] : undefined,
+            },
+            loading: false,
+            error: null,
+            cwd: "/repo",
+            provider: "github",
+            replyMode: "thread",
+            onReply: () => {},
+          }),
+        ),
+      );
+    const replyButtons = () => text().split("Reply").length - 1;
+
+    for (const timeline of [true, false]) {
+      show(false, timeline);
+      expect(toggle()).toBeNull();
+      expect(text()).toContain("Guard the retry");
+      expect(text()).toContain("Thanks");
+      const unresolvedReplies = replyButtons();
+
+      show(true, timeline);
+      expect(toggle()?.getAttribute("aria-expanded")).toBe("false");
+      expect(text()).toContain("Open question");
+      expect(text()).toContain("src/retry.ts:12");
+      expect(text()).toContain("Resolved");
+      expect(text()).toContain("2 replies");
+      expect(text()).not.toContain("Guard the retry");
+      expect(text()).not.toContain("Thanks");
+      expect(replyButtons()).toBe(1);
+
+      act(() => toggle()?.click());
+      show(true, timeline);
+      expect(toggle()?.getAttribute("aria-expanded")).toBe("true");
+      expect(text()).toContain("Guard the retry");
+      expect(text()).toContain("Thanks");
+      expect(text()).not.toContain("2 replies");
+      expect(replyButtons()).toBe(unresolvedReplies);
+
+      show(false, timeline);
+      show(true, timeline);
+      expect(toggle()?.getAttribute("aria-expanded")).toBe("false");
+
+      act(() => toggle()?.click());
+      act(() => toggle()?.click());
+      expect(text()).not.toContain("Guard the retry");
+    }
+    act(() => root.unmount());
+  });
+});

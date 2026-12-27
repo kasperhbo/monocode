@@ -143,7 +143,7 @@ impl Section {
             Section::Skills => "skill instructions prompt",
             Section::Monos => "mono resident agent mascot claim project title bar",
             Section::Inbox => {
-                "github gitlab linear jira atlassian azure devops connect token integration"
+                "github gitlab bitbucket linear jira atlassian azure devops connect token integration"
             }
             Section::Archive => "archived restore delete hidden",
             Section::Worktrees => "git branch worktree working copy project create delete",
@@ -508,6 +508,12 @@ pub(crate) const INDEX: &[(&str, Section, &str, &str)] = &[
         "token self-managed merge request connect",
     ),
     (
+        "bitbucket",
+        Section::Inbox,
+        "Bitbucket",
+        "atlassian cloud email api token pull request builds pipelines connect",
+    ),
+    (
         "azuredevops",
         Section::Inbox,
         "ADO",
@@ -615,6 +621,13 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bitbucket_connection_is_searchable() {
+        let results = search("bitbucket", "Wayland");
+        assert_eq!(results[0].setting, Some("bitbucket"));
+        assert_eq!(results[0].section, Section::Inbox);
     }
 
     #[test]

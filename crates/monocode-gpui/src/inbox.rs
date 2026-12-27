@@ -30,7 +30,13 @@ use std::{
 pub(crate) enum Event {
     Close,
     OpenSession(i64),
-    StartSession { item: Box<Item>, prompt: String },
+    StartSession {
+        item: Box<Item>,
+        prompt: String,
+        /// Work on this pull request's source branch, not on what the project
+        /// has checked out.
+        pull_request: Option<Box<Details>>,
+    },
     ItemsChanged(Vec<Item>),
 }
 
@@ -69,6 +75,15 @@ pub(crate) struct Inbox {
     diff: Option<Diff>,
     diff_view: Entity<DiffView>,
     checks: Option<Checks>,
+    expanded_builds: std::collections::HashSet<String>,
+    /// Steps per build link, with the check they were read for.
+    build_details: std::collections::HashMap<
+        String,
+        (
+            model::Check,
+            Result<model::bitbucket::BitbucketBuildDetails, String>,
+        ),
+    >,
     tab: Tab,
     loading: bool,
     detail_loading: bool,
@@ -81,7 +96,14 @@ pub(crate) struct Inbox {
     post_error: Option<String>,
     thread_error: Option<String>,
     expanded_comments: std::collections::HashSet<String>,
+    /// Resolved threads the user opened; the rest show only their header.
+    opened_threads: Vec<String>,
+    /// GitHub's method, or `merge:<strategy>` for Bitbucket, whose strategy
+    /// stays empty until `merge_options` are read or one is chosen.
     merge_action: String,
+    /// Bitbucket only: None while not read.
+    merge_options: Option<Result<model::bitbucket::MergeOptions, String>>,
+    merge_request: u64,
     reply: Option<(String, String)>,
     generation: u64,
     detail_generation: u64,
@@ -97,6 +119,8 @@ pub(crate) struct Inbox {
     connecting: bool,
     connect_error: Option<String>,
     start_project: PathBuf,
+    /// Until the shell has opened or refused the session asked for.
+    starting: bool,
     project_picker: bool,
     project_anchor: AnchorSlot,
     action_menu: bool,
@@ -111,6 +135,10 @@ pub(crate) struct Inbox {
     notifications: model::NotificationTracker,
     last_refresh: Instant,
     _subscriptions: Vec<Subscription>,
+}
+
+fn is_merge(action: &str) -> bool {
+    matches!(action, "merge" | "squash" | "rebase") || action.starts_with("merge:")
 }
 
 /// The inbox opens scoped to the project it was opened from.
@@ -273,6 +301,8 @@ impl Inbox {
             diff: None,
             diff_view,
             checks: None,
+            expanded_builds: Default::default(),
+            build_details: Default::default(),
             tab: Tab::Summary,
             loading: false,
             detail_loading: false,
@@ -285,7 +315,10 @@ impl Inbox {
             post_error: None,
             thread_error: None,
             expanded_comments: Default::default(),
+            opened_threads: vec![],
             merge_action: "merge".into(),
+            merge_options: None,
+            merge_request: 0,
             reply: None,
             generation: 0,
             detail_generation: 0,
@@ -301,6 +334,7 @@ impl Inbox {
             connecting: false,
             connect_error: None,
             start_project: cwd,
+            starting: false,
             project_picker: false,
             project_anchor: AnchorSlot::default(),
             action_menu: false,
@@ -587,6 +621,8 @@ impl Inbox {
         self.diff_view
             .update(cx, |view, cx| view.set_files(vec![], cx));
         self.checks = None;
+        self.expanded_builds.clear();
+        self.build_details.clear();
         self.extra_loading = false;
         self.extra_error = None;
         self.details = None;
@@ -597,7 +633,15 @@ impl Inbox {
         self.post_error = None;
         self.thread_error = None;
         self.expanded_comments.clear();
-        self.merge_action = "merge".into();
+        self.opened_threads.clear();
+        self.merge_action = if self.item().is_some_and(|item| item.provider == "bitbucket") {
+            "merge:"
+        } else {
+            "merge"
+        }
+        .into();
+        self.merge_options = None;
+        self.merge_request += 1;
         self.confirm_action = None;
         self.action_error = None;
         self.action_notice = None;
@@ -765,6 +809,9 @@ impl Inbox {
                         }
                         if let Some(checks) = checks {
                             this.checks = Some(checks);
+                            for check in this.builds_to_load() {
+                                this.load_build(check, cx);
+                            }
                         }
                     }
                     Err(error) => this.extra_error = Some(error),
@@ -824,6 +871,13 @@ impl Inbox {
             .map(|item| PathBuf::from(item.project_path))
             .unwrap_or_else(|| self.start_project.clone())
     }
+    fn can_start(&self) -> bool {
+        !self.detail_loading && self.details.is_some() && !self.starting
+    }
+    pub(crate) fn started(&mut self, cx: &mut Context<Self>) {
+        self.starting = false;
+        cx.notify();
+    }
     fn start(&mut self, cx: &mut Context<Self>) {
         if let Some(mut item) = self.item() {
             if item.project_path.is_empty() {
@@ -836,11 +890,15 @@ impl Inbox {
                 .map(|(c, _)| format!("{}: {}", c.author, c.body))
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            let prompt = item.prompt(&format!("{body}\n\n{discussion}"), false);
+            let is_pr = item.kind == "pr";
+            let prompt = item.prompt(&format!("{body}\n\n{discussion}"), is_pr);
+            self.starting = true;
             cx.emit(Event::StartSession {
                 item: Box::new(item),
                 prompt,
+                pull_request: self.details.clone().filter(|_| is_pr).map(Box::new),
             });
+            cx.notify();
         }
     }
     pub(crate) fn open_connection(&mut self, provider: String, cx: &mut Context<Self>) {
@@ -905,6 +963,14 @@ impl Inbox {
                 match result {
                     Ok(status) => {
                         let connected = status.connected;
+                        if disconnect {
+                            if this.item().is_some_and(|item| item.provider == provider) {
+                                this.selected = None;
+                                this.reset_detail(cx);
+                            }
+                            this.snapshot.items.retain(|item| item.provider != provider);
+                            this.snapshot.errors.remove(&provider);
+                        }
                         this.snapshot.connections.insert(provider.clone(), status);
                         this.connect_token.update(cx, |input, cx| input.set_text(String::new(), cx));
                         if connected || disconnect {
@@ -920,8 +986,112 @@ impl Inbox {
         }).detach();
         cx.notify();
     }
+    fn toggle_build(&mut self, url: String, cx: &mut Context<Self>) {
+        if !self.expanded_builds.remove(&url) {
+            self.build_details.remove(&url);
+            if let Some(check) = self.build(&url) {
+                self.load_build(check, cx);
+            }
+            self.expanded_builds.insert(url);
+        }
+        cx.notify();
+    }
+    fn build(&self, url: &str) -> Option<model::Check> {
+        self.checks
+            .as_ref()?
+            .checks
+            .iter()
+            .find(|check| check.url.as_deref() == Some(url))
+            .cloned()
+    }
+    /// Expanded builds whose steps can differ from what is shown: running ones,
+    /// and ones that changed since their steps were read, such as a build that
+    /// just finished or was run again.
+    fn builds_to_load(&self) -> Vec<model::Check> {
+        self.expanded_builds
+            .iter()
+            .filter_map(|url| self.build(url).map(|check| (url, check)))
+            .filter(|(url, check)| {
+                check.state == "pending"
+                    || !matches!(self.build_details.get(*url), Some((read, Ok(_))) if read == check)
+            })
+            .map(|(_, check)| check)
+            .collect()
+    }
+    fn load_build(&mut self, check: model::Check, cx: &mut Context<Self>) {
+        let (Some(item), Some(url)) = (self.item(), check.url.clone()) else {
+            return;
+        };
+        let Some(build) = model::bitbucket::build_id(&url, &item.repo) else {
+            return;
+        };
+        let data_dir = self.service.data_dir.clone();
+        let generation = self.detail_generation;
+        let task = cx.background_executor().spawn(async move {
+            model::bitbucket::bitbucket_build_details(data_dir, item.repo, build)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.detail_generation == generation {
+                    this.build_details.insert(url, (check, result));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+    /// Reads the merge strategies and checks, only for an open menu or dialog.
+    fn load_merge_options(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self.item() else {
+            return;
+        };
+        self.merge_options = None;
+        self.merge_request += 1;
+        let request = self.merge_request;
+        let data_dir = self.service.data_dir.clone();
+        let task = cx.background_executor().spawn(async move {
+            model::bitbucket::merge_options(&data_dir, &item.repo, item.number)
+        });
+        cx.spawn(async move |this, cx| {
+            let options = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.merge_request == request {
+                    this.set_merge_options(options);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+    /// Keeps the chosen strategy if the branch still allows it.
+    fn set_merge_options(&mut self, options: Result<model::bitbucket::MergeOptions, String>) {
+        if let Ok(options) = &options {
+            let chosen = self.merge_action.strip_prefix("merge:");
+            if !options
+                .strategies
+                .iter()
+                .any(|name| Some(name.as_str()) == chosen)
+            {
+                self.merge_action = format!("merge:{}", options.default_strategy);
+            }
+            if self.confirm_action.as_deref().is_some_and(is_merge) {
+                self.confirm_action = Some(self.merge_action.clone());
+            }
+        }
+        self.merge_options = Some(options);
+    }
+    /// Whether the open dialog can be confirmed. A Bitbucket merge waits for
+    /// its options, and is not sent when a check is known to block it.
+    fn can_confirm(&self) -> bool {
+        !self
+            .confirm_action
+            .as_deref()
+            .is_some_and(|action| action.starts_with("merge:"))
+            || matches!(&self.merge_options, Some(Ok(options)) if options.blockers.is_empty())
+    }
     fn run_action(&mut self, cx: &mut Context<Self>) {
-        if self.acting {
+        if self.acting || !self.can_confirm() {
             return;
         }
         let (Some(item), Some(action)) = (self.item(), self.confirm_action.clone()) else {
@@ -931,7 +1101,8 @@ impl Inbox {
         self.action_error = None;
         let service = self.service.clone();
         let key = item.key();
-        let merging = matches!(action.as_str(), "merge" | "squash" | "rebase");
+        let merging = is_merge(&action);
+        let name = format!("{} #{}", item.repo, item.number);
         let task = cx
             .background_executor()
             .spawn(async move { service.action(&item, &action) });
@@ -939,20 +1110,34 @@ impl Inbox {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.acting = false;
+                // A merge can take a minute, so another item can be open by now.
+                let shown = this.selected.as_ref() == Some(&key);
                 match result {
                     Ok(item) => {
-                        this.action_notice = (merging
-                            && !item.state.eq_ignore_ascii_case("merged"))
-                        .then(|| "Merge queued or auto-merge enabled.".into());
+                        let notice = (merging && !item.state.eq_ignore_ascii_case("merged"))
+                            .then_some(if item.provider == "bitbucket" {
+                                "Bitbucket has not confirmed the merge yet. It may still be running, so check the pull request before you merge again."
+                            } else {
+                                "Merge queued or auto-merge enabled."
+                            });
+                        if shown {
+                            this.action_notice = notice.map(Into::into);
+                            this.confirm_action = None;
+                        } else if let Some(notice) = notice {
+                            this.action_notice = Some(format!("{name}: {notice}"));
+                        }
                         if let Some(old) = this.snapshot.items.iter_mut().find(|i| i.key() == key) {
                             *old = item;
                         }
-                        this.confirm_action = None;
                         this.load_detail(false, cx);
-                        this.refresh(cx);
                     }
-                    Err(error) => this.action_error = Some(error),
+                    Err(error) if shown && this.confirm_action.is_some() => {
+                        this.action_error = Some(error);
+                    }
+                    Err(error) => this.action_notice = Some(format!("{name}: {error}")),
                 }
+                // Also after an error: it may have been done when its answer was lost.
+                this.refresh(cx);
                 cx.notify();
             });
         })

@@ -496,6 +496,8 @@ impl Monos {
         self.changed(cx);
         id
     }
+    // Opened from the menu bar, which only macOS has.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(super) fn open_floating(&mut self, id: String, cx: &mut Context<Self>) {
         if self.roster.get(&id).is_none() {
             return;

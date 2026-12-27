@@ -345,9 +345,13 @@ impl Monos {
                 .chat()
                 .map(|v| Kind::from_id(&v.read(cx).summary.provider))
                 .unwrap_or(Kind::Codex);
+            let data_dir = locked(&self.store)
+                .ok()
+                .and_then(|store| store.data_dir().map(Path::to_path_buf));
             let changes = cx.new(|cx| {
                 let mut view = crate::changes::Changes::new(git.clone(), window, cx);
                 view.text_provider = provider;
+                view.data_dir = data_dir;
                 view
             });
             let event_key = key.clone();

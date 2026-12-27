@@ -6,6 +6,92 @@ use gpui::{
     rgb,
 };
 
+/// The buttons beside Merge.
+fn state_actions(item: &Item) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let open = item.state.eq_ignore_ascii_case("open");
+    // Bitbucket cannot reopen a declined pull request.
+    let reopen = item.state.eq_ignore_ascii_case("closed") && item.provider != "bitbucket";
+    [
+        (open && item.draft, "ready", "Ready for review"),
+        (open && !item.draft, "draft", "Convert to draft"),
+        (open, "close", "Close pull request"),
+        (reopen, "reopen", "Reopen pull request"),
+    ]
+    .into_iter()
+    .filter(|(show, _, _)| *show)
+    .map(|(_, action, label)| (action, label))
+}
+/// What a Bitbucket merge dialog says before anyone confirms, and whether each
+/// line is bad news.
+fn merge_notes(
+    options: Option<&Result<model::bitbucket::MergeOptions, String>>,
+) -> Vec<(String, bool)> {
+    let options = match options {
+        None => return vec![("Checking whether it can be merged…".into(), false)],
+        Some(Err(error)) => return vec![(error.clone(), true)],
+        Some(Ok(options)) => options,
+    };
+    if let Some(error) = &options.checks_error {
+        return vec![(
+            format!(
+                "MonoCode could not read the merge checks, so Bitbucket may refuse this merge. {error}"
+            ),
+            true,
+        )];
+    }
+    let mut notes = vec![];
+    if !options.blockers.is_empty() {
+        notes.push(("Bitbucket does not allow this merge yet:".into(), true));
+        notes.extend(options.blockers.iter().map(|text| (text.clone(), true)));
+    } else if options.unfinished {
+        notes.push((
+            "Some merge checks have no result yet, so Bitbucket may refuse this merge.".into(),
+            false,
+        ));
+    }
+    notes
+}
+/// Name and description of a merge method. GitHub's own three, or one of the
+/// strategies Bitbucket allows for the branch, which may be new to MonoCode.
+fn merge_method(action: &str) -> (String, &'static str) {
+    let (label, description) = match action {
+        "merge" | "merge:merge_commit" => (
+            "Create a merge commit",
+            "Add every commit to the base branch.",
+        ),
+        "squash" | "merge:squash" => ("Squash and merge", "Combine the commits into one."),
+        "rebase" => (
+            "Rebase and merge",
+            "Add the commits without a merge commit.",
+        ),
+        "merge:fast_forward" => (
+            "Fast-forward",
+            "Add the commits without a merge commit when possible.",
+        ),
+        "merge:squash_fast_forward" => (
+            "Squash, fast-forward only",
+            "Combine the commits into one, only if the branch is up to date.",
+        ),
+        "merge:rebase_fast_forward" => (
+            "Rebase and fast-forward",
+            "Rebase the commits and add them without a merge commit.",
+        ),
+        "merge:rebase_merge" => (
+            "Rebase and merge",
+            "Rebase the commits and add them with a merge commit.",
+        ),
+        _ => {
+            let name = action.trim_start_matches("merge:").replace('_', " ");
+            let mut letters = name.chars();
+            let label = letters
+                .next()
+                .map(|first| first.to_uppercase().chain(letters).collect())
+                .unwrap_or_default();
+            return (label, "");
+        }
+    };
+    (label.into(), description)
+}
 fn action(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
     plain_action(id, label).hover(|s| s.bg(content(0.07)).text_color(content(1.)))
 }
@@ -141,6 +227,18 @@ fn failed_check(state: &str) -> bool {
         "failure" | "failed" | "error" | "timed_out" | "cancelled" | "action_required"
     )
 }
+fn check_color(state: &str) -> Hsla {
+    if matches!(
+        state.to_lowercase().as_str(),
+        "success" | "neutral" | "skipped"
+    ) {
+        rgb(0x4ade80).into()
+    } else if failed_check(state) {
+        rgb(0xf87171).into()
+    } else {
+        rgb(0xfbbf24).into()
+    }
+}
 fn review_event(comment: &model::Comment) -> bool {
     comment.kind == "review" && comment.body.trim().is_empty() && comment.replies.is_empty()
 }
@@ -234,6 +332,7 @@ fn provider_mark(provider: &str) -> gpui::Svg {
     let (path, color) = match provider {
         "linear" => ("inbox-linear", content(0.8)),
         "jira" => ("inbox-jira", rgb(0x2684ff).into()),
+        "bitbucket" => ("inbox-bitbucket", rgb(0x2684ff).into()),
         "gitlab" => ("inbox-gitlab", rgb(0xfc6d26).into()),
         "azuredevops" => ("inbox-azuredevops", content(0.8)),
         _ => ("inbox-github", content(0.8)),
@@ -833,9 +932,15 @@ impl Inbox {
                                 item.assignees.is_empty()
                                     && matches!(
                                         item.provider.as_str(),
-                                        "github" | "gitlab" | "azuredevops"
+                                        "github" | "gitlab" | "azuredevops" | "bitbucket"
                                     ),
-                                |d| d.child("·").child("Unassigned"),
+                                |d| {
+                                    d.child("·").child(if item.provider == "bitbucket" {
+                                        "No reviewers"
+                                    } else {
+                                        "Unassigned"
+                                    })
+                                },
                             )
                             .when(!item.created_at.is_empty(), |d| {
                                 d.child("·")
@@ -922,24 +1027,37 @@ impl Inbox {
                             .flex_wrap()
                             .items_center()
                             .gap(px(8.))
-                            .when(!is_pr, |d| {
-                                d.child(
-                                    action("inbox-send-agent", "Open in new session")
-                                        .px(px(12.))
-                                        .bg(content(1.))
-                                        .text_color(shell_fill())
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .when(self.detail_loading || self.details.is_none(), |d| {
-                                            d.opacity(0.4)
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if !this.detail_loading && this.details.is_some() {
-                                                this.start(cx);
-                                            }
-                                        })),
+                            .when(is_pr, |d| d.child(self.pr_actions(&item, cx)))
+                            .child(
+                                action(
+                                    "inbox-send-agent",
+                                    if self.starting {
+                                        "Opening…"
+                                    } else {
+                                        "Open in new session"
+                                    },
                                 )
-                            })
-                            .when(!is_pr && item.project_path.is_empty(), |d| {
+                                .debug_selector(|| "inbox-send-agent".into())
+                                .px(px(12.))
+                                .map(|d| {
+                                    if is_pr {
+                                        d.border_1().border_color(content(0.15))
+                                    } else {
+                                        d.bg(content(1.))
+                                            .text_color(shell_fill())
+                                            .font_weight(FontWeight::MEDIUM)
+                                    }
+                                })
+                                .when(!self.can_start(), |d| d.opacity(0.4))
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        if this.can_start() {
+                                            this.start(cx);
+                                        }
+                                    },
+                                )),
+                            )
+                            .when(item.project_path.is_empty(), |d| {
                                 d.child(
                                     icon_action(
                                         "inbox-choose-project",
@@ -958,9 +1076,6 @@ impl Inbox {
                                         },
                                     )),
                                 )
-                            })
-                            .when(is_pr && item.provider == "github", |d| {
-                                d.child(self.pr_actions(&item, cx))
                             })
                             .child(self.copy_link_button(&item, cx))
                             .child(
@@ -998,11 +1113,22 @@ impl Inbox {
                                     [
                                         (Tab::Summary, "Summary"),
                                         (Tab::Code, "Code"),
-                                        (Tab::Checks, "Checks"),
+                                        (
+                                            Tab::Checks,
+                                            if item.provider == "bitbucket" {
+                                                "Builds"
+                                            } else {
+                                                "Checks"
+                                            },
+                                        ),
                                     ]
                                     .into_iter()
                                     .filter(|(tab, _)| {
-                                        *tab != Tab::Checks || item.provider == "github"
+                                        *tab != Tab::Checks
+                                            || matches!(
+                                                item.provider.as_str(),
+                                                "github" | "bitbucket"
+                                            )
                                     })
                                     .map(|(tab, label)| {
                                         plain_action(format!("inbox-tab-{label}"), label)
@@ -1095,12 +1221,14 @@ impl Inbox {
         button.on_click(on_click).into_any_element()
     }
     fn pr_actions(&self, item: &Item, cx: &mut Context<Self>) -> AnyElement {
+        let bitbucket = item.provider == "bitbucket";
+        if !bitbucket && item.provider != "github" {
+            return div().into_any_element();
+        }
         let open = item.state.eq_ignore_ascii_case("open");
-        let selected = self.merge_action.clone();
-        let merge_label = match selected.as_str() {
-            "squash" => "Squash and merge",
-            "rebase" => "Rebase and merge",
-            _ => "Merge pull request",
+        let merge_label = match self.merge_action.as_str() {
+            "merge" | "merge:" => "Merge pull request".into(),
+            method => merge_method(method).0,
         };
         div()
             .flex()
@@ -1121,7 +1249,7 @@ impl Inbox {
                         .child(
                             icon_action_ink(
                                 "inbox-pr-merge",
-                                merge_label,
+                                &merge_label,
                                 "git-merge",
                                 shell_fill(),
                             )
@@ -1132,9 +1260,12 @@ impl Inbox {
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     if !this.acting {
-                                        this.confirm_action = Some(selected.clone());
+                                        this.confirm_action = Some(this.merge_action.clone());
                                         this.action_error = None;
                                         this.action_notice = None;
+                                        if bitbucket {
+                                            this.load_merge_options(cx);
+                                        }
                                         cx.notify();
                                     }
                                 },
@@ -1154,60 +1285,52 @@ impl Inbox {
                                 .border_color(shell_fill().opacity(0.2))
                                 .cursor_pointer()
                                 .child(icon("chevron-down", 12.).text_color(shell_fill()))
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     if !this.acting {
                                         this.action_menu = !this.action_menu;
+                                        if bitbucket
+                                            && this.action_menu
+                                            && !matches!(this.merge_options, Some(Ok(_)))
+                                        {
+                                            this.load_merge_options(cx);
+                                        }
                                         cx.notify();
                                     }
                                 })),
                         ),
                 )
             })
-            .children(
-                [
-                    (open && item.draft, "ready", "Ready for review"),
-                    (open && !item.draft, "draft", "Convert to draft"),
-                    (open, "close", "Close pull request"),
-                    (
-                        item.state.eq_ignore_ascii_case("closed"),
-                        "reopen",
-                        "Reopen pull request",
-                    ),
-                ]
-                .into_iter()
-                .filter(|(show, _, _)| *show)
-                .map(|(_, action_name, label)| {
-                    let anchor_ix = match action_name {
-                        "ready" => 0,
-                        "draft" => 1,
-                        "close" => 2,
-                        _ => 3,
-                    };
-                    icon_action(
-                        format!("inbox-pr-{action_name}"),
-                        label,
-                        match action_name {
-                            "draft" => "git-pull-request-draft",
-                            "close" => "git-pull-request-closed",
-                            _ => "git-pull-request",
-                        },
-                    )
-                    .relative()
-                    .child(self.pr_action_anchors[anchor_ix].probe())
-                    .border_1()
-                    .border_color(content(0.15))
-                    .px(px(12.))
-                    .when(self.acting, |d| d.opacity(0.4))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.acting {
-                            this.confirm_action = Some(action_name.into());
-                            this.action_error = None;
-                            this.action_notice = None;
-                            cx.notify();
-                        }
-                    }))
-                }),
-            )
+            .children(state_actions(item).map(|(action_name, label)| {
+                let anchor_ix = match action_name {
+                    "ready" => 0,
+                    "draft" => 1,
+                    "close" => 2,
+                    _ => 3,
+                };
+                icon_action(
+                    format!("inbox-pr-{action_name}"),
+                    label,
+                    match action_name {
+                        "draft" => "git-pull-request-draft",
+                        "close" => "git-pull-request-closed",
+                        _ => "git-pull-request",
+                    },
+                )
+                .relative()
+                .child(self.pr_action_anchors[anchor_ix].probe())
+                .border_1()
+                .border_color(content(0.15))
+                .px(px(12.))
+                .when(self.acting, |d| d.opacity(0.4))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.acting {
+                        this.confirm_action = Some(action_name.into());
+                        this.action_error = None;
+                        this.action_notice = None;
+                        cx.notify();
+                    }
+                }))
+            }))
             .when_some(self.action_notice.clone(), |d, notice| {
                 d.child(
                     div()
@@ -1230,14 +1353,18 @@ impl Inbox {
     ) -> AnyElement {
         let nested = matches!(style, CommentStyle::Reply);
         let timeline = matches!(style, CommentStyle::Timeline);
-        let has_body = !comment.body.trim().is_empty();
-        let has_replies = !nested && !comment.replies.is_empty();
+        let collapsible = !nested && comment.resolved;
+        let collapsed = collapsible && !self.opened_threads.contains(&comment.id);
+        let has_body = !collapsed && !comment.body.trim().is_empty();
+        let has_replies = !collapsed && !nested && !comment.replies.is_empty();
         let author = if comment.author.is_empty() {
             "ghost"
         } else {
             &comment.author
         };
-        let reply_id = if item.provider == "linear" {
+        let reply_id = if collapsed {
+            String::new()
+        } else if item.provider == "linear" {
             comment.id.clone()
         } else if item.provider == "github" {
             comment.thread_id.clone()
@@ -1331,6 +1458,35 @@ impl Inbox {
                         }
                     }),
                 )
+            })
+            .when(collapsible, |d| {
+                let id = comment.id.clone();
+                d.child("·").child(
+                    action(
+                        format!("inbox-thread-{}", comment.id),
+                        if collapsed {
+                            "Show thread"
+                        } else {
+                            "Hide thread"
+                        },
+                    )
+                    .debug_selector(|| "inbox-thread-toggle".into())
+                    .aria_expanded(!collapsed)
+                    .h_auto()
+                    .px_0()
+                    .text_color(content(0.5))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        toggle(&mut this.opened_threads, id.clone());
+                        this.summary_scroll.remeasure();
+                        cx.notify();
+                    })),
+                )
+            })
+            .when(collapsed && !comment.replies.is_empty(), |d| {
+                d.child("·").child(match comment.replies.len() {
+                    1 => "1 reply".into(),
+                    count => format!("{count} replies"),
+                })
             })
             .when(!reply_id.is_empty(), |d| {
                 let name = author.to_string();
@@ -1463,6 +1619,11 @@ impl Inbox {
         let Some(thread) = &self.thread else {
             return;
         };
+        // Reopened on the provider: collapse again the next time it is resolved.
+        self.opened_threads.retain(|id| {
+            let mut comments = thread.comments.iter();
+            comments.any(|comment| comment.resolved && comment.id == *id)
+        });
         let timeline = self
             .item()
             .is_some_and(|item| item.kind == "pr" && item.provider == "github");
@@ -2051,34 +2212,57 @@ impl Inbox {
     }
 
     fn checks_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let bitbucket = self.item().is_some_and(|item| item.provider == "bitbucket");
         div().id("inbox-checks-scroll").min_h_0().flex_1().overflow_y_scroll().px(px(12.)).py(px(20.))
-            .when(self.extra_loading, |d| d.child(message("Loading checks…")))
+            .when(self.extra_loading, |d| d.child(message(if bitbucket { "Loading builds…" } else { "Loading checks…" })))
             .when_some(self.extra_error.clone(), |d, text| d.child(error(text)))
             .when_some(self.checks.clone(), |d, checks| {
-                let failed = checks.checks.iter().filter(|c| matches!(c.state.to_lowercase().as_str(), "failure" | "failed" | "error" | "timed_out" | "cancelled" | "action_required")).cloned().collect::<Vec<_>>();
-                d.when(checks.checks.is_empty(), |d| d.child(message("No checks reported")))
+                let failed = checks.checks.iter().filter(|c| failed_check(&c.state)).cloned().collect::<Vec<_>>();
+                d.when(checks.checks.is_empty(), |d| d.child(message(if bitbucket { "No builds reported" } else { "No checks reported" })))
                     .when(!failed.is_empty(), |d| d.child(div().mb(px(12.)).flex().items_center().gap(px(8.))
-                        .child(div().flex_1().text_size(px(12.)).text_color(content(0.7)).child(format!("{} failing checks", failed.len())))
+                        .child(div().flex_1().text_size(px(12.)).text_color(content(0.7)).child(format!("{} failing {}", failed.len(), if bitbucket { "builds" } else { "checks" })))
                         .child(action("inbox-fix-checks", "Fix with agent").bg(content(0.1)).on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(mut item) = this.item() {
                                 if item.project_path.is_empty() { item.project_path = this.start_project.to_string_lossy().into_owned(); }
                                 let evidence = failed.iter().map(|check| format!("{}: {} {}", check.name, check.state, check.url.as_deref().unwrap_or(""))).collect::<Vec<_>>().join("\n");
                                 let prompt = format!("Investigate and repair the failing CI checks for {} {}: {}\n{}\n\n{}\n\nRead the check logs, reproduce the failures, implement the fix, and run relevant checks.", item.repo, item.reference(), item.title, item.url, evidence);
-                                cx.emit(Event::StartSession { item: Box::new(item), prompt });
+                                cx.emit(Event::StartSession { item: Box::new(item), prompt, pull_request: None });
                             }
                         })))))
                     .children(checks.checks.iter().enumerate().map(|(ix, check)| {
                         let state = check.state.to_lowercase();
-                        let color: Hsla = if matches!(state.as_str(), "success" | "neutral" | "skipped") { rgb(0x4ade80).into() }
-                            else if matches!(state.as_str(), "failure" | "failed" | "error" | "timed_out" | "cancelled" | "action_required") { rgb(0xf87171).into() }
-                            else { rgb(0xfbbf24).into() };
+                        let color = check_color(&state);
                         let url = check.url.clone();
-                        div().id(("inbox-check", ix)).py(px(12.)).border_b_1().border_color(content(0.07)).flex().items_center().gap(px(10.))
-                            .child(icon(if state == "success" { "check-circle" } else { "circle-dot" }, 15.).text_color(color))
-                            .child(div().flex_1().min_w_0().child(div().text_size(px(12.)).text_color(content(0.85)).child(check.name.clone()))
-                                .child(div().text_size(px(11.)).text_color(content(0.4)).child(check.workflow.clone())))
-                            .child(div().text_size(px(11.)).text_color(color).child(check.state.replace('_', " ").to_lowercase()))
-                            .when(url.is_some(), |d| d.child(action(format!("inbox-check-link-{ix}"), "Details ↗").on_click(move |_, _, cx| { if let Some(url) = &url { cx.open_url(url); } })))
+                        let expandable = bitbucket && self.item().is_some_and(|item| model::bitbucket::build_id(url.as_deref().unwrap_or(""), &item.repo).is_some());
+                        let expanded = url.as_ref().is_some_and(|url| self.expanded_builds.contains(url));
+                        let duration = match (check.started_at.as_deref(), check.completed_at.as_deref()) {
+                            (Some(start), Some(end)) => {
+                                let seconds = (model::timestamp_ms(end) - model::timestamp_ms(start)).max(0) / 1000;
+                                format!("{}m {}s", seconds / 60, seconds % 60)
+                            },
+                            _ => String::new(),
+                        };
+                        div().id(("inbox-check", ix)).py(px(12.)).border_b_1().border_color(content(0.07)).flex().flex_col().gap(px(8.))
+                            .child(div().flex().items_center().gap(px(10.))
+                                .child(icon(if state == "success" { "check-circle" } else { "circle-dot" }, 15.).text_color(color))
+                                .child(div().flex_1().min_w_0().child(div().text_size(px(12.)).text_color(content(0.85)).child(check.name.clone()))
+                                    .child(div().text_size(px(11.)).text_color(content(0.4)).child(check.workflow.clone())))
+                                .child(div().text_size(px(11.)).text_color(content(0.4)).child(duration))
+                                .child(div().text_size(px(11.)).text_color(color).child(check.state.replace('_', " ").to_lowercase()))
+                                .when(expandable, |d| {
+                                    let url = url.clone().unwrap_or_default();
+                                    d.child(action(format!("inbox-build-steps-{ix}"), if expanded { "Hide steps" } else { "Steps" }).on_click(cx.listener(move |this, _, _, cx| this.toggle_build(url.clone(), cx))))
+                                })
+                                .when(url.is_some(), |d| d.child(action(format!("inbox-check-link-{ix}"), "Details ↗").on_click({ let url = url.clone(); move |_, _, cx| { if let Some(url) = &url { cx.open_url(url); } } }))))
+                            .when(expanded, |d| {
+                                match url.as_ref().and_then(|url| self.build_details.get(url)) {
+                                    None => d.child(message("Loading steps…")),
+                                    Some((_, Err(text))) => d.child(error(text.clone())),
+                                    Some((_, Ok(details))) => d
+                                        .when_some(details.notice.clone(), |d, notice| d.child(message(notice)))
+                                        .children(details.steps.iter().map(|step| div().pl(px(25.)).text_size(px(12.)).text_color(content(0.7)).child(format!("{} · {}", step.name, step.state.replace('_', " "))))),
+                                }
+                            })
                     }))
             }).into_any_element()
     }
@@ -2117,7 +2301,10 @@ impl Inbox {
             caption("FILTER INBOX").into_any_element(),
             menu_row(
                 "inbox-assigned",
-                if matches!(self.state.source.as_str(), "gitlab" | "azuredevops") {
+                if matches!(
+                    self.state.source.as_str(),
+                    "gitlab" | "azuredevops" | "bitbucket"
+                ) {
                     "Needs my attention"
                 } else {
                     "Assigned to me"
@@ -2185,6 +2372,9 @@ impl Inbox {
                     },
                 ),
             ] {
+                if self.state.source == "bitbucket" && kind == "issue" {
+                    continue;
+                }
                 rows.push(
                     menu_row(
                         format!("inbox-kind-{kind}"),
@@ -2395,6 +2585,9 @@ impl Inbox {
             "github" => {
                 "Install GitHub CLI, then run gh auth login in a terminal. Check again when signed in."
             }
+            "bitbucket" => {
+                "Use your Atlassian email and a Bitbucket API token with read:user:bitbucket, read:repository:bitbucket, read:pullrequest:bitbucket and write:pullrequest:bitbucket. Add read:pipeline:bitbucket for build steps."
+            }
             "linear" => "Create a personal API key in Linear → Settings → Security & Access.",
             "jira" => "Connect your Jira Cloud site with your Atlassian email and an API token.",
             "gitlab" => {
@@ -2459,18 +2652,26 @@ impl Inbox {
                             .text_color(content(0.5))
                             .child(hint),
                     )
-                    .when(provider != "github" && provider != "linear", |d| {
-                        d.child(
-                            div()
-                                .px(px(10.))
-                                .py(px(8.))
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_color(content(0.1))
-                                .child(self.connect_url.clone()),
-                        )
+                    .when(provider == "bitbucket", |d| {
+                        d.child(action("inbox-bitbucket-create-token", "Create API token ↗").on_click(|_, _, cx| {
+                            cx.open_url("https://id.atlassian.com/manage-profile/security/api-tokens");
+                        }))
                     })
-                    .when(provider == "jira", |d| {
+                    .when(
+                        provider != "github" && provider != "linear" && provider != "bitbucket",
+                        |d| {
+                            d.child(
+                                div()
+                                    .px(px(10.))
+                                    .py(px(8.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(content(0.1))
+                                    .child(self.connect_url.clone()),
+                            )
+                        },
+                    )
+                    .when(provider == "jira" || provider == "bitbucket", |d| {
                         d.child(
                             div()
                                 .px(px(10.))
@@ -2569,6 +2770,22 @@ impl Inbox {
 
     fn action_menu_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let weak = cx.entity().downgrade();
+        let github = !self.merge_action.starts_with("merge:");
+        let methods = match &self.merge_options {
+            _ if github => ["merge", "squash", "rebase"].map(String::from).to_vec(),
+            Some(Ok(options)) => options
+                .strategies
+                .iter()
+                .map(|name| format!("merge:{name}"))
+                .collect(),
+            _ => vec![],
+        };
+        let note = match &self.merge_options {
+            _ if github => None,
+            None => Some("Loading merge strategies…".to_string()),
+            Some(Err(error)) => Some(error.clone()),
+            Some(Ok(_)) => None,
+        };
         popover(
             "inbox-action-menu",
             Anchor::Slot(self.action_anchor.clone()),
@@ -2581,72 +2798,60 @@ impl Inbox {
                 cx.notify();
             });
         })
-        .children(
-            [
-                (
-                    "merge",
-                    "Create a merge commit",
-                    "Add every commit to the base branch.",
-                ),
-                (
-                    "squash",
-                    "Squash and merge",
-                    "Combine the commits into one.",
-                ),
-                (
-                    "rebase",
-                    "Rebase and merge",
-                    "Add the commits without a merge commit.",
-                ),
-            ]
-            .into_iter()
-            .map(|(name, label, description)| {
-                div()
-                    .id(format!("inbox-merge-{name}"))
-                    .role(Role::MenuItemRadio)
-                    .aria_label(label)
-                    .w_full()
-                    .px(px(8.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .flex()
-                    .items_start()
-                    .gap(px(8.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(content(0.08)))
-                    .child(div().mt(px(4.)).size(px(6.)).rounded_full().bg(
-                        if self.merge_action == name {
-                            accent_color()
-                        } else {
-                            content(0.2)
-                        },
-                    ))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(content(0.9))
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .mt(px(2.))
-                                    .text_size(px(11.))
-                                    .line_height(px(15.))
-                                    .text_color(content(0.45))
-                                    .child(description),
-                            ),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.merge_action = name.into();
-                        this.action_menu = false;
-                        cx.notify();
-                    }))
-            }),
-        )
+        .children(note.map(|note| {
+            div()
+                .p(px(8.))
+                .text_size(px(11.))
+                .text_color(content(0.55))
+                .child(note)
+        }))
+        .children(methods.into_iter().map(|name| {
+            let (label, description) = merge_method(&name);
+            div()
+                .id(format!("inbox-merge-{name}"))
+                .role(Role::MenuItemRadio)
+                .aria_label(label.clone())
+                .w_full()
+                .px(px(8.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .cursor_pointer()
+                .hover(|s| s.bg(content(0.08)))
+                .child(div().mt(px(4.)).size(px(6.)).rounded_full().bg(
+                    if self.merge_action == name {
+                        accent_color()
+                    } else {
+                        content(0.2)
+                    },
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(content(0.9))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .mt(px(2.))
+                                .text_size(px(11.))
+                                .line_height(px(15.))
+                                .text_color(content(0.45))
+                                .child(description),
+                        ),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.merge_action = name.clone();
+                    this.action_menu = false;
+                    cx.notify();
+                }))
+        }))
         .into_any_element()
     }
     fn action_confirmation(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2662,7 +2867,29 @@ impl Inbox {
         } else {
             format!("“{}”", details.base_ref_name)
         };
+        let merging = is_merge(&action_name);
+        let bitbucket_merge = action_name.starts_with("merge:");
+        let is_bitbucket = self.item().is_some_and(|item| item.provider == "bitbucket");
         let (title, detail, label, progress) = match action_name.as_str() {
+            _ if bitbucket_merge => {
+                let (method, description) = merge_method(&action_name);
+                let method = if method.is_empty() {
+                    String::new()
+                } else {
+                    format!("{method}. {description} ")
+                };
+                (
+                    "Merge this pull request?",
+                    format!(
+                        "{source} will be merged into {destination}. {method}The source branch is kept."
+                    ),
+                    match &self.merge_options {
+                        Some(Ok(options)) if options.checks_error.is_some() => "Merge anyway",
+                        _ => "Merge pull request",
+                    },
+                    "Merging…",
+                )
+            }
             "merge" => (
                 "Merge this pull request?",
                 format!(
@@ -2689,7 +2916,12 @@ impl Inbox {
             ),
             "close" => (
                 "Close this pull request?",
-                "The pull request will close without merging. You can reopen it later.".into(),
+                if is_bitbucket {
+                    "The pull request will be declined without merging. Bitbucket cannot reopen it."
+                } else {
+                    "The pull request will close without merging. You can reopen it later."
+                }
+                .into(),
                 "Close pull request",
                 "Closing…",
             ),
@@ -2719,8 +2951,20 @@ impl Inbox {
             "reopen" => self.pr_action_anchors[3].clone(),
             _ => self.action_anchor.clone(),
         };
+        let red = Hsla::from(rgb(0xf87171));
+        let notes = if bitbucket_merge {
+            merge_notes(self.merge_options.as_ref())
+        } else {
+            vec![]
+        };
+        let blocked = !self.can_confirm();
         let weak = cx.entity().downgrade();
-        popover("inbox-pr-confirmation", Anchor::Slot(anchor))
+        let mut dialog = popover("inbox-pr-confirmation", Anchor::Slot(anchor));
+        if self.acting {
+            // It stays open for up to a minute, and must not block the window.
+            dialog = dialog.allow_outside_press();
+        }
+        dialog
             .width(320.)
             .gap(5.)
             .padding(12.)
@@ -2756,15 +3000,18 @@ impl Inbox {
                             .child(detail),
                     ),
             )
-            .when_some(self.action_error.clone(), |d, text| {
-                d.child(
-                    div()
-                        .mt(px(8.))
-                        .text_size(px(11.))
-                        .text_color(rgb(0xf87171))
-                        .child(text),
-                )
-            })
+            .children(
+                notes
+                    .into_iter()
+                    .chain(self.action_error.clone().map(|text| (text, true)))
+                    .map(|(text, bad)| {
+                        div()
+                            .mt(px(8.))
+                            .text_size(px(11.))
+                            .text_color(if bad { red } else { content(0.55) })
+                            .child(text)
+                    }),
+            )
             .child(
                 div()
                     .mt(px(12.))
@@ -2790,19 +3037,19 @@ impl Inbox {
                         .font_weight(FontWeight::MEDIUM)
                         .bg(if action_name == "close" {
                             Hsla::from(rgb(0xf43f5e)).opacity(0.2)
-                        } else if matches!(action_name.as_str(), "merge" | "squash" | "rebase") {
+                        } else if merging {
                             Hsla::from(rgb(0x10b981)).opacity(0.2)
                         } else {
                             content(1.)
                         })
                         .text_color(if action_name == "close" {
                             rgb(0xfda4af).into()
-                        } else if matches!(action_name.as_str(), "merge" | "squash" | "rebase") {
+                        } else if merging {
                             rgb(0x6ee7b7).into()
                         } else {
                             shell_fill()
                         })
-                        .when(self.acting, |d| d.opacity(0.6))
+                        .when(self.acting || blocked, |d| d.opacity(0.6))
                         .on_click(cx.listener(|this, _, _, cx| this.run_action(cx))),
                     ),
             )
@@ -2913,6 +3160,45 @@ mod tests {
     };
     use std::sync::{Arc, Mutex};
 
+    #[test]
+    fn bitbucket_native_builds_classify_for_styling_and_failure_actions() {
+        use model::bitbucket::{BitbucketPrCheck, BitbucketPrChecks};
+
+        let native = model::Checks::from(BitbucketPrChecks {
+            head_oid: "commit-sha".into(),
+            checks: ["pass", "fail", "cancel", "pending", "unknown"]
+                .into_iter()
+                .map(|state| BitbucketPrCheck {
+                    name: state.into(),
+                    workflow: String::new(),
+                    state: state.into(),
+                    url: None,
+                    started_at: None,
+                    completed_at: None,
+                })
+                .collect(),
+        });
+        for (check, (state, color, failed)) in native.checks.iter().zip([
+            ("success", 0x4ade80, false),
+            ("failure", 0xf87171, true),
+            ("cancelled", 0xf87171, true),
+            ("pending", 0xfbbf24, false),
+            ("unknown", 0xfbbf24, false),
+        ]) {
+            assert_eq!(check.state, state);
+            assert_eq!(check_color(&check.state), Hsla::from(rgb(color)));
+            assert_eq!(failed_check(&check.state), failed);
+        }
+        // Both the summary and Builds' Fix with agent action use this predicate.
+        let failed = native
+            .checks
+            .iter()
+            .filter(|check| failed_check(&check.state))
+            .map(|check| check.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(failed, ["fail", "cancel"]);
+    }
+
     struct Fixture {
         inbox: Entity<Inbox>,
         item: Item,
@@ -2957,6 +3243,273 @@ mod tests {
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
         cx.refresh().unwrap();
         cx.run_until_parked();
+    }
+    #[gpui::test]
+    fn a_pull_request_opens_in_a_new_session_to_discuss_its_source_branch(cx: &mut TestAppContext) {
+        let started = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let inbox = fixture(cx)
+            .update(cx, |fixture, _, _| fixture.inbox.clone())
+            .unwrap();
+        cx.update(|cx| {
+            let started = started.clone();
+            cx.subscribe(&inbox, move |_, event: &Event, _| {
+                if let Event::StartSession {
+                    item,
+                    prompt,
+                    pull_request,
+                } = event
+                {
+                    started.borrow_mut().push((
+                        item.project_path.clone(),
+                        prompt.clone(),
+                        pull_request.as_ref().map(|pr| pr.head_ref_name.clone()),
+                    ));
+                }
+            })
+            .detach();
+        });
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, _| inbox.clone())
+                .unwrap()
+        });
+        // GitLab has no merge or draft actions here, but it can start a session.
+        for provider in ["github", "gitlab"] {
+            let click = |cx: &mut TestAppContext| {
+                cx.refresh().unwrap();
+                cx.run_until_parked();
+                let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+                let button = visual.debug_bounds("inbox-send-agent").unwrap();
+                visual.simulate_click(button.center(), gpui::Modifiers::default());
+                visual.run_until_parked();
+            };
+            inbox.update(cx, |inbox, _| {
+                inbox.snapshot.items[0].provider = provider.into();
+                inbox.selected = Some(inbox.snapshot.items[0].key());
+                inbox.details.as_mut().unwrap().head_ref_name = "topic".into();
+                inbox.detail_loading = true;
+            });
+            click(cx);
+            assert!(started.borrow().is_empty(), "the branch is not known yet");
+            inbox.update(cx, |inbox, _| inbox.detail_loading = false);
+            click(cx);
+            click(cx);
+            {
+                let mut started = started.borrow_mut();
+                assert_eq!(started.len(), 1, "a second click opens no second session");
+                let (project, prompt, branch) = started.remove(0);
+                assert_eq!(project, "/private/tmp/inbox-regression");
+                assert!(prompt.starts_with("Help me understand and discuss"));
+                assert_eq!(branch.as_deref(), Some("topic"));
+            }
+            inbox.update(cx, |inbox, cx| inbox.started(cx));
+            assert!(inbox.read_with(cx, |inbox, _| inbox.can_start()));
+        }
+
+        inbox.update(cx, |inbox, cx| {
+            inbox.snapshot.items[0].kind = "issue".into();
+            inbox.selected = Some(inbox.snapshot.items[0].key());
+            inbox.start(cx);
+        });
+        let (_, prompt, branch) = started.borrow_mut().remove(0);
+        assert!(prompt.starts_with("Work on this item"));
+        assert_eq!(branch, None);
+    }
+    #[test]
+    fn a_declined_bitbucket_pull_request_cannot_be_reopened() {
+        let actions = |provider: &str, state: &str, draft| {
+            state_actions(&Item {
+                provider: provider.into(),
+                state: state.into(),
+                draft,
+                ..Default::default()
+            })
+            .map(|(action, _)| action)
+            .collect::<Vec<_>>()
+        };
+        for provider in ["github", "bitbucket"] {
+            assert_eq!(actions(provider, "open", false), ["draft", "close"]);
+            assert_eq!(actions(provider, "open", true), ["ready", "close"]);
+            assert!(actions(provider, "merged", false).is_empty());
+        }
+        assert_eq!(actions("github", "closed", false), ["reopen"]);
+        assert!(actions("bitbucket", "closed", false).is_empty());
+    }
+    #[test]
+    fn merge_strategies_have_readable_names_even_when_new() {
+        assert_eq!(merge_method("squash").0, "Squash and merge");
+        assert_eq!(merge_method("merge:squash").0, "Squash and merge");
+        assert_eq!(merge_method("merge:octopus_merge").0, "Octopus merge");
+        assert_eq!(merge_method("merge:").0, "");
+    }
+    #[gpui::test]
+    fn a_bitbucket_merge_waits_for_its_checks_and_stops_at_a_blocking_one(cx: &mut TestAppContext) {
+        use model::bitbucket::MergeOptions;
+        let window = fixture(cx);
+        window
+            .update(cx, |fixture, _, cx| {
+                let github = fixture.item.clone();
+                let item = Item {
+                    provider: "bitbucket".into(),
+                    ..github.clone()
+                };
+                fixture.item = item.clone();
+                fixture.inbox.update(cx, |inbox, cx| {
+                    inbox.confirm_action = Some(inbox.merge_action.clone());
+                    assert!(inbox.can_confirm(), "GitHub has nothing to wait for");
+
+                    inbox.snapshot.items = vec![github, item.clone()];
+                    inbox.select(item.key(), cx);
+                    inbox.confirm_action = Some(inbox.merge_action.clone());
+                    assert!(!inbox.can_confirm(), "not read yet");
+                    let _ = inbox.action_confirmation(cx);
+                    inbox.run_action(cx);
+                    assert!(!inbox.acting);
+
+                    let options = MergeOptions {
+                        strategies: vec!["merge_commit".into(), "octopus".into()],
+                        default_strategy: "octopus".into(),
+                        ..Default::default()
+                    };
+                    inbox.set_merge_options(Ok(options.clone()));
+                    assert_eq!(inbox.confirm_action.as_deref(), Some("merge:octopus"));
+                    assert!(inbox.can_confirm());
+                    assert!(merge_notes(inbox.merge_options.as_ref()).is_empty());
+                    let _ = inbox.action_menu_view(cx);
+
+                    // A chosen strategy outlives the checks being read again.
+                    inbox.merge_action = "merge:merge_commit".into();
+                    inbox.set_merge_options(Ok(MergeOptions {
+                        blockers: vec!["A build failed.".into()],
+                        ..options.clone()
+                    }));
+                    assert_eq!(inbox.confirm_action.as_deref(), Some("merge:merge_commit"));
+                    assert!(!inbox.can_confirm());
+                    let notes = merge_notes(inbox.merge_options.as_ref());
+                    assert!(notes.contains(&("A build failed.".into(), true)));
+
+                    // Unread checks are said to be unread, and Bitbucket decides.
+                    inbox.set_merge_options(Ok(MergeOptions {
+                        checks_error: Some("Try later.".into()),
+                        ..options
+                    }));
+                    assert!(inbox.can_confirm());
+                    let notes = merge_notes(inbox.merge_options.as_ref());
+                    assert!(notes[0].1 && notes[0].0.contains("could not read"));
+
+                    inbox.set_merge_options(Err("Offline".into()));
+                    assert!(!inbox.can_confirm());
+                    // Declining needs no checks.
+                    inbox.confirm_action = Some("close".into());
+                    assert!(inbox.can_confirm());
+                });
+            })
+            .unwrap();
+    }
+    #[gpui::test]
+    fn a_running_action_leaves_the_window_usable_and_its_failure_is_shown(cx: &mut TestAppContext) {
+        let inbox = fixture(cx)
+            .update(cx, |fixture, _, _| fixture.inbox.clone())
+            .unwrap();
+        let started = std::rc::Rc::new(std::cell::Cell::new(0));
+        cx.update(|cx| {
+            let started = started.clone();
+            cx.subscribe(&inbox, move |_, event: &Event, _| {
+                if matches!(event, Event::StartSession { .. }) {
+                    started.set(started.get() + 1);
+                }
+            })
+            .detach();
+        });
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, _| inbox.clone())
+                .unwrap()
+        });
+        inbox.update(cx, |inbox, _| {
+            inbox.details.as_mut().unwrap().head_ref_name = "topic".into();
+            inbox.confirm_action = Some("close".into());
+            inbox.acting = true;
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        let button = visual.debug_bounds("inbox-send-agent").unwrap();
+        visual.simulate_click(button.center(), gpui::Modifiers::default());
+        assert_eq!(started.get(), 1, "the dialog swallowed the click");
+
+        inbox.update(cx, |inbox, cx| {
+            let item = Item {
+                provider: "bitbucket".into(),
+                repo: "acme/app".into(),
+                ..inbox.snapshot.items[0].clone()
+            };
+            let other = Item {
+                number: 8,
+                ..item.clone()
+            };
+            inbox.snapshot.items = vec![item.clone(), other.clone()];
+            inbox.acting = false;
+            // Keeps the list as it is: a refresh waits for the running one.
+            inbox.loading = true;
+            inbox.select(item.key(), cx);
+            inbox.confirm_action = Some("close".into());
+            inbox.run_action(cx);
+            // Going to another item and back closes the dialog.
+            inbox.select(other.key(), cx);
+            inbox.select(item.key(), cx);
+        });
+        cx.run_until_parked();
+        inbox.read_with(cx, |inbox, _| {
+            assert!(!inbox.acting && inbox.refresh_queued);
+            assert_eq!(
+                inbox.action_notice.as_deref(),
+                Some("acme/app #7: Connect Bitbucket in Settings")
+            );
+        });
+    }
+    #[gpui::test]
+    fn a_refresh_reads_steps_only_for_builds_that_can_have_changed(cx: &mut TestAppContext) {
+        let window = fixture(cx);
+        window
+            .update(cx, |fixture, _, cx| {
+                fixture.inbox.update(cx, |inbox, _| {
+                    let url = "https://bitbucket.org/acme/app/pipelines/results/7";
+                    let check = |state: &str, completed: Option<&str>| model::Check {
+                        state: state.into(),
+                        url: Some(url.into()),
+                        completed_at: completed.map(Into::into),
+                        ..Default::default()
+                    };
+                    let running = check("pending", None);
+                    let finished = check("success", Some("2026-10-07T10:00:00Z"));
+                    let rerun = check("success", Some("2026-10-07T11:00:00Z"));
+                    let mut loads = |current: &model::Check, read_for: &model::Check, ok| {
+                        let steps = model::bitbucket::BitbucketBuildDetails {
+                            steps: vec![],
+                            annotations: vec![],
+                            notice: None,
+                        };
+                        let result = if ok { Ok(steps) } else { Err("failed".into()) };
+                        inbox
+                            .build_details
+                            .insert(url.into(), (read_for.clone(), result));
+                        inbox.checks = Some(Checks {
+                            checks: vec![current.clone()],
+                            ..Default::default()
+                        });
+                        inbox.expanded_builds.clear();
+                        assert!(inbox.builds_to_load().is_empty(), "collapsed");
+                        inbox.expanded_builds.insert(url.into());
+                        inbox.builds_to_load().len()
+                    };
+                    assert_eq!(loads(&running, &running, true), 1, "still running");
+                    assert_eq!(loads(&finished, &running, true), 1, "just finished");
+                    assert_eq!(loads(&finished, &finished, true), 0, "already read");
+                    assert_eq!(loads(&running, &finished, true), 1, "running again");
+                    assert_eq!(loads(&rerun, &finished, true), 1, "ran again unseen");
+                    assert_eq!(loads(&finished, &finished, false), 1, "reading failed");
+                });
+            })
+            .unwrap();
     }
     #[gpui::test]
     fn the_inbox_opens_scoped_to_its_project_and_labels_projects_by_appearance(
@@ -3141,6 +3694,79 @@ mod tests {
             .unwrap();
     }
     #[gpui::test]
+    fn resolved_threads_stay_collapsed_until_opened(cx: &mut TestAppContext) {
+        let window = fixture(cx);
+        // Reads the thread again, with its first comment resolved or not.
+        let refresh = |resolved: bool, cx: &mut TestAppContext| {
+            window
+                .update(cx, |fixture, _, cx| {
+                    fixture.inbox.update(cx, |inbox, cx| {
+                        let thread = inbox.thread.as_mut().unwrap();
+                        thread.comments.truncate(2);
+                        thread.comments[0].resolved = resolved;
+                        thread.comments[0].replies = vec![model::Comment {
+                            id: "reply".into(),
+                            body: "Done".into(),
+                            ..Default::default()
+                        }];
+                        let mut comments = thread.comments.clone();
+                        comments.extend(thread.comments[0].replies.clone());
+                        inbox.comments = comments
+                            .into_iter()
+                            .map(|comment| {
+                                let body = comment.body.clone();
+                                let doc = cx.new(|cx| {
+                                    document::InboxDocument::new(body, PathBuf::from("/repo"), cx)
+                                });
+                                (comment, doc)
+                            })
+                            .collect();
+                        inbox.rebuild_activity();
+                    })
+                })
+                .unwrap();
+            draw(window, cx);
+        };
+        // Which of the thread's body, its reply and the next comment are laid out.
+        let shown = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |fixture, _, cx| {
+                    let inbox = fixture.inbox.read(cx);
+                    ["comment-0", "reply", "comment-1"].map(|id| {
+                        let (_, doc) = inbox.comments.iter().find(|(c, _)| c.id == id).unwrap();
+                        doc.read(cx).measured_rows() > 0
+                    })
+                })
+                .unwrap()
+        };
+        let click_toggle = |cx: &mut TestAppContext| {
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            let toggle = visual.debug_bounds("inbox-thread-toggle").unwrap();
+            visual.simulate_click(toggle.center(), gpui::Modifiers::default());
+            draw(window, cx);
+        };
+
+        refresh(false, cx);
+        assert_eq!(shown(cx), [true, true, true], "unresolved is untouched");
+
+        refresh(true, cx);
+        assert_eq!(shown(cx), [false, false, true]);
+        click_toggle(cx);
+        assert_eq!(shown(cx), [true, true, true]);
+        window
+            .update(cx, |fixture, _, cx| {
+                let inbox = fixture.inbox.read(cx);
+                assert!(inbox.expanded_comments.is_empty(), "the body stays clamped");
+            })
+            .unwrap();
+        refresh(true, cx);
+        assert_eq!(shown(cx), [true, true, true], "a refresh keeps it open");
+
+        refresh(false, cx);
+        refresh(true, cx);
+        assert_eq!(shown(cx), [false, false, true], "resolved again");
+    }
+    #[gpui::test]
     fn linear_team_filters_hide_cached_issues_before_refresh(cx: &mut TestAppContext) {
         let window = fixture(cx);
         window
@@ -3229,6 +3855,11 @@ mod tests {
                 })
             })
             .unwrap();
+    }
+
+    #[test]
+    fn partial_bitbucket_approval_keeps_its_count() {
+        assert_eq!(review_label("1 of 2 approved"), "1 of 2 approved");
     }
 
     #[test]

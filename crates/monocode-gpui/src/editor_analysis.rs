@@ -540,7 +540,8 @@ mod parity_tests {
     }
     #[test]
     fn large_tsx_analysis_highlights_the_end_of_the_current_and_original_file() {
-        let source = include_str!("../../../src/app/App.tsx");
+        // The editor passes LF text; Git can check this file out with CRLF.
+        let source = &include_str!("../../../src/app/App.tsx").replace("\r\n", "\n");
         let original = format!("{source}\nexport const previousHighlightTail = \"tail\";\n");
         let analysis = analyze("App.tsx", source, Some(&original)).unwrap();
         let last = analysis

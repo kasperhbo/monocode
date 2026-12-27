@@ -44,6 +44,7 @@ pub struct GitHubWorkItemDetails {
     pub author_avatar_url: String,
     pub base_ref_name: String,
     pub head_ref_name: String,
+    pub fork: bool,
     pub review_decision: String,
 }
 
@@ -290,7 +291,7 @@ pub(super) fn git_github_work_item_details_for(
     let repo = format!("{owner}/{name}");
     let number = number.to_string();
     let fields = if kind == "pr" {
-        "body,author,baseRefName,headRefName,reviewDecision"
+        "body,author,baseRefName,headRefName,isCrossRepository,reviewDecision"
     } else {
         "body,author"
     };
@@ -301,7 +302,7 @@ pub(super) fn git_github_work_item_details_for(
     parse_github_work_item_details(&json)
 }
 
-fn parse_github_work_item_details(json: &str) -> Result<GitHubWorkItemDetails, String> {
+pub(super) fn parse_github_work_item_details(json: &str) -> Result<GitHubWorkItemDetails, String> {
     #[derive(Deserialize)]
     struct Author {
         #[serde(default)]
@@ -319,6 +320,8 @@ fn parse_github_work_item_details(json: &str) -> Result<GitHubWorkItemDetails, S
         #[serde(default)]
         head_ref_name: String,
         #[serde(default)]
+        is_cross_repository: bool,
+        #[serde(default)]
         review_decision: Option<String>,
     }
     let row: Row = serde_json::from_str(json).map_err(|error| error.to_string())?;
@@ -330,6 +333,7 @@ fn parse_github_work_item_details(json: &str) -> Result<GitHubWorkItemDetails, S
         author_avatar_url,
         base_ref_name: row.base_ref_name,
         head_ref_name: row.head_ref_name,
+        fork: row.is_cross_repository,
         review_decision: row.review_decision.unwrap_or_default(),
     })
 }

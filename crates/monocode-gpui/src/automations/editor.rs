@@ -40,6 +40,7 @@ pub(super) fn events(kind: &str) -> Vec<(String, String)> {
             ("pull_request_opened", "Pull request opened"),
             ("issue_opened", "Issue opened"),
         ],
+        "bitbucket" => &[("pull_request_opened", "Pull request opened")],
         "gitlab" => &[
             ("merge_request_opened", "Merge request opened"),
             ("issue_opened", "Issue opened"),
@@ -1282,6 +1283,7 @@ fn next_run_preview(timestamp: i64) -> String {
     else {
         return "Next run —".into();
     };
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut zone = gmt_offset();
     #[cfg(unix)]
     {

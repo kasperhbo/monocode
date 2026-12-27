@@ -433,6 +433,63 @@ pub fn create_project_worktree(
             "Worktree created, but could not be found. Refresh the working copies.".into()
         })
 }
+/// The path of a working copy of `branch` with at least a pull request's
+/// commits, which are `source` on `remote`: the one that has the branch
+/// checked out, else a new one. An existing branch is only fast-forwarded.
+pub fn pull_request_worktree(
+    cwd: &Path,
+    remote: &str,
+    source: &str,
+    branch: &str,
+) -> Result<String, String> {
+    valid_branch(cwd, branch)?;
+    let local = format!("refs/heads/{branch}");
+    let fetched = if source == local {
+        format!("refs/remotes/{remote}/{branch}")
+    } else {
+        // Outside refs/remotes, where it would be listed as a branch.
+        format!("refs/monocode/pull-requests/{branch}")
+    };
+    let refspec = format!("+{source}:{fetched}");
+    crate::scm::git_checked(cwd, &["fetch", "--no-tags", "--", remote, &refspec])
+        .map_err(|error| format!("Could not fetch the pull request's branch: {error}"))?;
+    let contains = |branch: &str, commit: &str| {
+        git(cwd, &["merge-base", "--is-ancestor", commit, branch]).is_ok()
+    };
+    let exists = git(cwd, &["show-ref", "--verify", "--quiet", &local]).is_ok();
+    let behind = exists && !contains(&local, &fetched);
+    if behind && !contains(&fetched, &local) {
+        return Err(format!(
+            "Your local branch {branch} has diverged from the pull request. Merge or rebase it, then try again."
+        ));
+    }
+    let checked_out = worktrees(cwd)?
+        .into_iter()
+        .find(|tree| tree.branch.as_deref() == Some(branch));
+    let tree = match checked_out {
+        Some(tree) if tree.missing => {
+            return Err(format!(
+                "The working copy of {branch} is missing: {}. Restore it or run `git worktree prune`, then try again.",
+                tree.path
+            ))
+        }
+        Some(tree) => tree,
+        None => create_project_worktree(cwd, branch, Some(&fetched), exists)?,
+    };
+    if behind {
+        // Git refuses when this would overwrite uncommitted changes.
+        git(
+            Path::new(&tree.path),
+            &["merge", "--ff-only", "--quiet", &fetched],
+        )?;
+    }
+    if !exists {
+        // Only so the branch can be pulled: a single-branch clone cannot track it.
+        let upstream = format!("--set-upstream-to={fetched}");
+        let _ = git(cwd, &["branch", &upstream, "--", branch]);
+    }
+    Ok(tree.path)
+}
 
 #[cfg(test)]
 mod tests {
@@ -688,5 +745,181 @@ mod tests {
             "origin/remote-feature"
         );
         assert!(create_branch(&cwd, "--orphan").is_err());
+    }
+
+    /// A clone at `project` whose `origin` has `main` and a newer `feat/x`,
+    /// and the author's checkout that can push more to it.
+    fn pull_request_repo(root: &Path) -> (PathBuf, PathBuf) {
+        let (remote, author, project) = (
+            root.join("remote.git"),
+            root.join("author"),
+            root.join("project"),
+        );
+        git(root, &["init", "--bare", "-b", "main", "remote.git"]).unwrap();
+        for clone in ["author", "project"] {
+            git(root, &["clone", remote.to_str().unwrap(), clone]).unwrap();
+            let clone = root.join(clone);
+            git(&clone, &["config", "user.name", "Native test"]).unwrap();
+            git(&clone, &["config", "user.email", "native@example.invalid"]).unwrap();
+            git(&clone, &["config", "commit.gpgsign", "false"]).unwrap();
+            git(&clone, &["config", "core.autocrlf", "false"]).unwrap();
+        }
+        git(&author, &["switch", "-C", "main"]).unwrap();
+        commit(&author, "base");
+        git(&author, &["push", "origin", "main"]).unwrap();
+        git(&project, &["pull", "origin", "main"]).unwrap();
+        git(&author, &["switch", "-c", "feat/x"]).unwrap();
+        commit(&author, "feature");
+        git(&author, &["push", "origin", "feat/x"]).unwrap();
+        (author, project)
+    }
+    /// Commits `name` as a file, so a checkout shows which commits it has.
+    fn commit(cwd: &Path, name: &str) {
+        std::fs::write(cwd.join(name), name).unwrap();
+        git(cwd, &["add", "--", name]).unwrap();
+        git(cwd, &["commit", "-m", name]).unwrap();
+    }
+    fn open_feature(cwd: &Path) -> Result<String, String> {
+        pull_request_worktree(cwd, "origin", "refs/heads/feat/x", "feat/x")
+    }
+    fn head(cwd: &Path) -> String {
+        git(cwd, &["rev-parse", "HEAD"]).unwrap()
+    }
+
+    #[test]
+    fn a_pull_request_opens_beside_the_main_checkout_and_follows_new_commits() {
+        let temp = tempfile::tempdir().unwrap();
+        let (author, project) = pull_request_repo(temp.path());
+        std::fs::write(project.join("base"), "unsaved\n").unwrap();
+
+        let path = open_feature(&project).unwrap();
+        let tree = Path::new(&path);
+        assert!(tree.join("feature").exists());
+        assert_eq!(
+            git(tree, &["rev-parse", "--abbrev-ref", "feat/x@{upstream}"])
+                .unwrap()
+                .trim(),
+            "origin/feat/x"
+        );
+        assert_eq!(snapshot(&project).unwrap().current.as_deref(), Some("main"));
+        assert_eq!(
+            std::fs::read_to_string(project.join("base")).unwrap(),
+            "unsaved\n"
+        );
+
+        commit(&author, "later");
+        git(&author, &["push", "origin", "feat/x"]).unwrap();
+        assert_eq!(
+            open_feature(&project).unwrap(),
+            path,
+            "the worktree is reused"
+        );
+        assert_eq!(head(tree), head(&author));
+
+        commit(tree, "local");
+        let local = head(tree);
+        assert_eq!(open_feature(&project).unwrap(), path);
+        assert_eq!(head(tree), local, "unpushed commits stay");
+
+        commit(&author, "conflicting");
+        git(&author, &["push", "origin", "feat/x"]).unwrap();
+        assert!(open_feature(&project).unwrap_err().contains("diverged"));
+        assert_eq!(head(tree), local);
+    }
+
+    #[test]
+    fn a_pull_request_uses_the_main_checkout_when_it_has_the_branch() {
+        let temp = tempfile::tempdir().unwrap();
+        let (author, project) = pull_request_repo(temp.path());
+        git(&project, &["fetch", "origin"]).unwrap();
+        git(&project, &["switch", "feat/x"]).unwrap();
+        std::fs::write(project.join("base"), "unsaved\n").unwrap();
+
+        let path = open_feature(&project).unwrap();
+        assert!(Path::new(&path).join("base").exists());
+        assert_eq!(worktrees(&project).unwrap().len(), 1);
+        assert_eq!(worktrees(&project).unwrap()[0].path, path);
+
+        std::fs::write(author.join("base"), "theirs\n").unwrap();
+        git(&author, &["commit", "-a", "-m", "theirs"]).unwrap();
+        git(&author, &["push", "origin", "feat/x"]).unwrap();
+        let before = head(&project);
+        assert!(
+            open_feature(&project).is_err(),
+            "it would overwrite the edit"
+        );
+        assert_eq!(head(&project), before);
+        assert_eq!(
+            std::fs::read_to_string(project.join("base")).unwrap(),
+            "unsaved\n"
+        );
+    }
+
+    #[test]
+    fn a_diverged_local_branch_is_refused_and_left_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, project) = pull_request_repo(temp.path());
+        git(&project, &["switch", "-c", "feat/x"]).unwrap();
+        commit(&project, "mine");
+        let mine = head(&project);
+        git(&project, &["switch", "main"]).unwrap();
+
+        assert!(open_feature(&project).unwrap_err().contains("diverged"));
+        assert_eq!(
+            git(&project, &["rev-parse", "refs/heads/feat/x"]).unwrap(),
+            mine
+        );
+        assert_eq!(worktrees(&project).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_fork_opens_from_the_pull_request_ref_and_never_from_a_branch_of_the_same_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let (author, project) = pull_request_repo(temp.path());
+        git(&author, &["push", "origin", "feat/x:refs/pull/12/head"]).unwrap();
+        let main = head(&project);
+
+        let path = pull_request_worktree(&project, "origin", "refs/pull/12/head", "pr-12").unwrap();
+        assert_eq!(head(Path::new(&path)), head(&author));
+        assert_eq!(head(&project), main);
+        assert!(!snapshot(&project)
+            .unwrap()
+            .branches
+            .iter()
+            .any(|branch| branch.remote.is_some() && branch.name.contains("pr-12")));
+    }
+
+    #[test]
+    fn unusable_pull_request_branches_leave_nothing_behind() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, project) = pull_request_repo(temp.path());
+        for name in [
+            "",
+            "gone",
+            "--upload-pack=touch x",
+            "a:refs/heads/main",
+            "@{-1}",
+            "x*",
+        ] {
+            let source = format!("refs/heads/{name}");
+            assert!(
+                pull_request_worktree(&project, "origin", &source, name).is_err(),
+                "{name}"
+            );
+        }
+        assert_eq!(worktrees(&project).unwrap().len(), 1);
+        assert_eq!(
+            git(
+                &project,
+                &["for-each-ref", "--format=%(refname)", "refs/heads"]
+            )
+            .unwrap()
+            .trim(),
+            "refs/heads/main"
+        );
+
+        let path = open_feature(&project).unwrap();
+        std::fs::remove_dir_all(&path).unwrap();
+        assert!(open_feature(&project).unwrap_err().contains("missing"));
     }
 }

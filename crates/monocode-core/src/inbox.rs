@@ -5,6 +5,7 @@ mod media;
 pub use media::png as media_png;
 pub mod azure_devops;
 pub use avatar::png as avatar_png;
+pub mod bitbucket;
 mod github;
 pub mod gitlab;
 pub mod jira;
@@ -19,12 +20,20 @@ use std::{
     process::Command,
 };
 
-pub const PROVIDERS: [&str; 5] = ["github", "linear", "jira", "gitlab", "azuredevops"];
+pub const PROVIDERS: [&str; 6] = [
+    "github",
+    "linear",
+    "jira",
+    "gitlab",
+    "azuredevops",
+    "bitbucket",
+];
 pub fn provider_label(provider: &str) -> &'static str {
     match provider {
         "linear" => "Linear",
         "jira" => "Jira",
         "gitlab" => "GitLab",
+        "bitbucket" => "Bitbucket",
         "azuredevops" => "ADO",
         _ => "GitHub",
     }
@@ -187,6 +196,8 @@ pub struct Details {
     pub author_avatar_url: String,
     pub base_ref_name: String,
     pub head_ref_name: String,
+    /// The source branch is in another repository than the pull request.
+    pub fork: bool,
     pub review_decision: String,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -241,7 +252,7 @@ pub struct Diff {
     pub patch: String,
     pub truncated: bool,
 }
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Check {
     pub name: String,
@@ -256,6 +267,31 @@ pub struct Check {
 pub struct Checks {
     pub head_oid: String,
     pub checks: Vec<Check>,
+}
+// The provider payload retains React's states; native checks use GitHub's vocabulary.
+impl From<bitbucket::BitbucketPrChecks> for Checks {
+    fn from(value: bitbucket::BitbucketPrChecks) -> Self {
+        Self {
+            head_oid: value.head_oid,
+            checks: value
+                .checks
+                .into_iter()
+                .map(|check| Check {
+                    name: check.name,
+                    workflow: check.workflow,
+                    state: match check.state.as_str() {
+                        "pass" => "success".into(),
+                        "fail" => "failure".into(),
+                        "cancel" => "cancelled".into(),
+                        _ => check.state,
+                    },
+                    url: check.url,
+                    started_at: check.started_at,
+                    completed_at: check.completed_at,
+                })
+                .collect(),
+        }
+    }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -612,6 +648,7 @@ fn convert<T: Serialize, U: DeserializeOwned>(value: T) -> Result<U, String> {
 impl Service {
     pub fn status(&self, provider: &str) -> Result<Status, String> {
         match provider {
+            "bitbucket" => convert(bitbucket::bitbucket_status(self.data_dir.clone())?),
             "linear" => convert(linear::linear_status(self.data_dir.clone())?),
             "jira" => convert(jira::jira_status(self.data_dir.clone())?),
             "gitlab" => convert(gitlab::gitlab_status(self.data_dir.clone())?),
@@ -642,6 +679,11 @@ impl Service {
         token: String,
     ) -> Result<Status, String> {
         match provider {
+            "bitbucket" => convert(bitbucket::bitbucket_set_config(
+                self.data_dir.clone(),
+                email,
+                token,
+            )?),
             "linear" => convert(linear::linear_set_token(self.data_dir.clone(), token)?),
             "jira" => convert(jira::jira_set_config(
                 self.data_dir.clone(),
@@ -730,7 +772,7 @@ impl Service {
                     )?);
                 }
                 let mut items = Vec::new();
-                if state.filters.assigned_to_me && provider != "github" {
+                if state.filters.assigned_to_me && matches!(provider, "gitlab" | "azuredevops") {
                     for kind in ["issue", "pr"] {
                         let rows: Vec<Item> = if provider == "gitlab" {
                             convert(gitlab::gitlab_list_todos(
@@ -754,6 +796,11 @@ impl Service {
                 }
                 let checkouts = repo_checkouts(projects, &self.cwd, |project| {
                     match provider {
+                        "bitbucket" => bitbucket::bitbucket_repo(
+                            self.data_dir.clone(),
+                            project.to_string_lossy().into_owned(),
+                        )
+                        .map(|r| vec![r]),
                         "github" => github::git_github_repositories_for(project),
                         "gitlab" => gitlab::gitlab_repo(
                             self.data_dir.clone(),
@@ -770,7 +817,18 @@ impl Service {
                 });
                 for (project, repo) in checkouts {
                     for kind in ["issue", "pr"] {
+                        if provider == "bitbucket" && kind != "pr" {
+                            continue;
+                        }
                         let rows: Vec<Item> = match provider {
+                            "bitbucket" => convert(bitbucket::bitbucket_list_work_items(
+                                self.data_dir.clone(),
+                                project.to_string_lossy().into_owned(),
+                                kind.into(),
+                                state.filters.assigned_to_me,
+                                state.filters.fetch_state().into(),
+                                Some(limit),
+                            )?)?,
                             "github" => convert(github::git_github_work_items_for(
                                 project,
                                 &repo,
@@ -824,6 +882,12 @@ impl Service {
     }
     pub fn details(&self, item: &Item) -> Result<Details, String> {
         match item.provider.as_str() {
+            "bitbucket" => convert(bitbucket::bitbucket_work_item_details(
+                self.data_dir.clone(),
+                item.repo.clone(),
+                item.kind.clone(),
+                item.number,
+            )?),
             "linear" => convert(linear::linear_issue_details(
                 self.data_dir.clone(),
                 item.id.clone(),
@@ -852,6 +916,56 @@ impl Service {
             )?),
         }
     }
+    /// The path of a working copy on a pull request's source branch.
+    pub fn pull_request_worktree(&self, item: &Item, details: &Details) -> Result<String, String> {
+        let project = self.project(item);
+        let label = provider_label(&item.provider);
+        // A fork gets a branch of its own: it often calls its branch `main`.
+        let fork_branch = format!("pr-{}", item.number);
+        let (source, branch) = match (details.fork, item.provider.as_str()) {
+            (false, _) => (
+                format!("refs/heads/{}", details.head_ref_name),
+                &details.head_ref_name,
+            ),
+            (true, "github") => (format!("refs/pull/{}/head", item.number), &fork_branch),
+            (true, "gitlab") => (
+                format!("refs/merge-requests/{}/head", item.number),
+                &fork_branch,
+            ),
+            _ => {
+                return Err(format!(
+                    "This pull request comes from a fork, and {label} does not offer its code through {}. Check out the fork's branch yourself and start a session there.",
+                    item.repo
+                ))
+            }
+        };
+        let site = match item.provider.as_str() {
+            "gitlab" | "azuredevops" => self.status(&item.provider)?.url,
+            _ => String::new(),
+        };
+        let repo = |url: &str| match item.provider.as_str() {
+            "bitbucket" => bitbucket::repo_from_remote(url),
+            "gitlab" => gitlab::project_from_remote(url, &site),
+            "azuredevops" => azure_devops::project_repo_from_remote(url, &site),
+            // Not an exact host: SSH aliases like github.com-work are common.
+            _ => gitlab::remote_authority_path(url)
+                .filter(|(host, _)| host.contains("github"))
+                .map(|(_, path)| path.trim_matches('/').trim_end_matches(".git").to_owned()),
+        };
+        let config = crate::git::git(project, &["config", "--list"])?;
+        let (remote, _) = config
+            .lines()
+            .filter_map(|line| line.strip_prefix("remote.")?.split_once(".url="))
+            .find(|(_, url)| repo(url).is_some_and(|repo| repo.eq_ignore_ascii_case(&item.repo)))
+            .ok_or_else(|| {
+                format!(
+                    "{} has no {label} remote for {}.",
+                    project.display(),
+                    item.repo
+                )
+            })?;
+        crate::git::pull_request_worktree(project, remote, &source, branch)
+    }
     fn project<'a>(&'a self, item: &'a Item) -> &'a Path {
         if item.project_path.is_empty() {
             &self.cwd
@@ -861,6 +975,12 @@ impl Service {
     }
     pub fn thread(&self, item: &Item) -> Result<Thread, String> {
         match item.provider.as_str() {
+            "bitbucket" => convert(bitbucket::bitbucket_work_item_thread(
+                self.data_dir.clone(),
+                item.repo.clone(),
+                item.kind.clone(),
+                item.number,
+            )?),
             "linear" => convert(linear::linear_issue_thread(
                 self.data_dir.clone(),
                 item.id.clone(),
@@ -891,6 +1011,13 @@ impl Service {
     }
     pub fn comment(&self, item: &Item, body: String, reply_to: String) -> Result<String, String> {
         match item.provider.as_str() {
+            "bitbucket" => bitbucket::bitbucket_work_item_comment(
+                self.data_dir.clone(),
+                item.repo.clone(),
+                item.kind.clone(),
+                item.number,
+                body,
+            ),
             "linear" => {
                 linear::linear_issue_comment(self.data_dir.clone(), item.id.clone(), body, reply_to)
             }
@@ -926,6 +1053,11 @@ impl Service {
     }
     pub fn diff_context(&self, item: &Item, full_context: bool) -> Result<Diff, String> {
         match item.provider.as_str() {
+            "bitbucket" => convert(bitbucket::bitbucket_pr_diff(
+                self.data_dir.clone(),
+                item.repo.clone(),
+                item.number,
+            )?),
             "gitlab" => convert(gitlab::gitlab_mr_diff(
                 self.data_dir.clone(),
                 item.repo.clone(),
@@ -946,6 +1078,14 @@ impl Service {
         }
     }
     pub fn checks(&self, item: &Item) -> Result<Checks, String> {
+        if item.provider == "bitbucket" {
+            return Ok(bitbucket::bitbucket_pr_checks(
+                self.data_dir.clone(),
+                item.repo.clone(),
+                item.number,
+            )?
+            .into());
+        }
         convert(github::git_github_pr_checks_for(
             self.project(item),
             &item.repo,
@@ -953,12 +1093,26 @@ impl Service {
         )?)
     }
     pub fn action(&self, item: &Item, action: &str) -> Result<Item, String> {
-        let mut updated: Item = convert(github::git_github_pr_action_for(
-            self.project(item),
-            &item.repo,
-            item.number,
-            action,
-        )?)?;
+        let mut updated: Item = match item.provider.as_str() {
+            "github" => convert(github::git_github_pr_action_for(
+                self.project(item),
+                &item.repo,
+                item.number,
+                action,
+            )?)?,
+            "bitbucket" => convert(bitbucket::pr_action(
+                &self.data_dir,
+                &item.repo,
+                item.number,
+                action,
+            )?)?,
+            other => {
+                return Err(format!(
+                    "Pull request actions are not available for {}",
+                    provider_label(other)
+                ))
+            }
+        };
         updated.provider = item.provider.clone();
         updated.project_path = item.project_path.clone();
         Ok(updated)
@@ -1050,6 +1204,43 @@ fn run_command(
 mod notification_tests {
     use super::*;
 
+    #[test]
+    fn bitbucket_native_checks_normalize_states_and_preserve_metadata() {
+        for (state, expected) in [
+            ("pass", "success"),
+            ("fail", "failure"),
+            ("cancel", "cancelled"),
+            ("pending", "pending"),
+            ("unknown", "unknown"),
+        ] {
+            let source = bitbucket::BitbucketPrChecks {
+                head_oid: "commit-sha".into(),
+                checks: vec![bitbucket::BitbucketPrCheck {
+                    name: "Build".into(),
+                    workflow: "Pipeline".into(),
+                    state: state.into(),
+                    url: Some("https://bitbucket.org/acme/app/pipelines/results/7".into()),
+                    started_at: Some("2026-10-30T12:00:00Z".into()),
+                    completed_at: Some("2026-10-30T12:01:00Z".into()),
+                }],
+            };
+            let native = Checks::from(source.clone());
+            assert_eq!(native.head_oid, source.head_oid);
+            let check = &native.checks[0];
+            let original = &source.checks[0];
+            assert_eq!(check.state, expected);
+            assert_eq!(check.name, original.name);
+            assert_eq!(check.workflow, original.workflow);
+            assert_eq!(check.url, original.url);
+            assert_eq!(check.started_at, original.started_at);
+            assert_eq!(check.completed_at, original.completed_at);
+            assert_eq!(
+                serde_json::to_value(&source).unwrap()["checks"][0]["state"],
+                state
+            );
+        }
+    }
+
     fn item(number: i64, provider: &str) -> Item {
         Item {
             provider: provider.into(),
@@ -1066,6 +1257,188 @@ mod notification_tests {
             items,
             ..Snapshot::default()
         }
+    }
+
+    #[test]
+    fn bitbucket_native_connection_and_provider_state_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = Service {
+            data_dir: directory.path().into(),
+            cwd: directory.path().into(),
+        };
+        assert!(!service.status("bitbucket").unwrap().connected);
+        // Same format as the Tauri connector: existing credentials carry over.
+        let path = directory.path().join("bitbucket-config.json");
+        let saved = r#"{"email":"dev@example.com","token":"saved-token","account_id":"account"}"#;
+        std::fs::write(&path, saved).unwrap();
+        let status = service.status("bitbucket").unwrap();
+        assert!(status.connected);
+        assert_eq!(status.email, "dev@example.com");
+        assert!(service
+            .connect(
+                "bitbucket",
+                String::new(),
+                "bad email".into(),
+                "new-token".into()
+            )
+            .is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        assert!(service.status("bitbucket").unwrap().connected);
+        assert!(
+            !service
+                .connect("bitbucket", String::new(), String::new(), String::new())
+                .unwrap()
+                .connected
+        );
+        assert!(!path.exists());
+        let store = Store::open(&directory.path().join("state.sqlite")).unwrap();
+        let state = ViewState {
+            source: "bitbucket".into(),
+            ..ViewState::default()
+        };
+        state.save(&store).unwrap();
+        assert_eq!(ViewState::load(&store).source, "bitbucket");
+    }
+    #[test]
+    fn details_say_when_a_pull_request_comes_from_a_fork() {
+        use serde_json::json;
+        let github = |cross: bool| {
+            let json = json!({ "headRefName": "main", "isCrossRepository": cross });
+            let details = github::parse_github_work_item_details(&json.to_string());
+            convert::<_, Details>(details.unwrap()).unwrap().fork
+        };
+        assert!(github(true) && !github(false));
+
+        let gitlab = |source: Option<i64>| {
+            let value = json!({ "source_project_id": source, "target_project_id": 5 });
+            gitlab::parse_work_item_details(&value, "pr").unwrap().fork
+        };
+        assert!(gitlab(Some(6)) && gitlab(None) && !gitlab(Some(5)));
+
+        let azure = |value| azure_devops::parse_pr_details(&value).unwrap().fork;
+        assert!(azure(
+            json!({ "forkSource": { "name": "refs/heads/main" } })
+        ));
+        assert!(!azure(json!({ "sourceRefName": "refs/heads/topic" })));
+
+        let bitbucket = |repository: Option<&str>| {
+            let value = json!({
+                "source": { "repository": repository.map(|name| json!({ "full_name": name })) },
+                "destination": { "repository": { "full_name": "acme/app" } }
+            });
+            bitbucket::parse_work_item_details(&value).unwrap().fork
+        };
+        assert!(bitbucket(Some("me/app")));
+        assert!(bitbucket(None), "the fork was deleted");
+        assert!(!bitbucket(Some("acme/app")));
+    }
+
+    #[test]
+    fn a_pull_request_opens_from_its_own_repository_and_never_guesses_a_fork() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = |cwd: &Path, args: &[&str]| crate::git::git(cwd, args).unwrap();
+        let project = temp.path().join("project");
+        git(temp.path(), &["init", "--bare", "remote.git"]);
+        git(temp.path(), &["init", "-b", "main", "project"]);
+        for (key, value) in [
+            ("user.name", "Native test"),
+            ("user.email", "native@example.invalid"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&project, &["config", key, value]);
+        }
+        git(&project, &["commit", "--allow-empty", "-m", "Base"]);
+        // The user's own fork is `origin`, and the pull request is upstream's.
+        // Every address leads to the local repository.
+        let local = temp
+            .path()
+            .join("remote.git")
+            .to_string_lossy()
+            .into_owned();
+        for (name, url) in [
+            ("origin", "https://github.com/me/app.git"),
+            ("bitbucket", "git@bitbucket.org:acme/app.git"),
+            ("gitlab", "https://gitlab.com/acme/app.git"),
+            ("azure", "git@ssh.dev.azure.com:v3/org/acme/app"),
+            ("upstream", "git@github.com-work:Acme/app.git"),
+        ] {
+            git(&project, &["remote", "add", name, url]);
+            if name != "origin" {
+                git(
+                    &project,
+                    &["config", "--add", &format!("url.{local}.insteadOf"), url],
+                );
+            }
+        }
+        for source in ["heads/topic", "pull/7/head", "merge-requests/7/head"] {
+            git(
+                &project,
+                &["push", "upstream", &format!("main:refs/{source}")],
+            );
+        }
+
+        let azure = r#"{"url":"https://dev.azure.com/org","token":"unused"}"#;
+        std::fs::write(temp.path().join("azure-devops-config.json"), azure).unwrap();
+        let mut service = Service {
+            data_dir: temp.path().into(),
+            cwd: project.clone(),
+        };
+        let open_in = |service: &Service, provider: &str, repo: &str, fork: bool| {
+            let mut item = item(7, provider);
+            item.repo = repo.into();
+            let details = Details {
+                head_ref_name: "topic".into(),
+                fork,
+                ..Details::default()
+            };
+            service.pull_request_worktree(&item, &details)
+        };
+        let open = |provider: &str, repo, fork| open_in(&service, provider, repo, fork);
+        let branch = |path: &str| {
+            crate::git::snapshot(Path::new(path))
+                .unwrap()
+                .current
+                .unwrap()
+        };
+        for provider in ["bitbucket", "github", "gitlab", "azuredevops"] {
+            let path = open(provider, "acme/app", false).unwrap();
+            assert_eq!(branch(&path), "topic", "{provider}");
+        }
+        for provider in ["github", "gitlab"] {
+            let path = open(provider, "acme/app", true).unwrap();
+            assert_eq!(branch(&path), "pr-7", "{provider}");
+        }
+        for provider in ["bitbucket", "azuredevops"] {
+            assert!(open(provider, "acme/app", true)
+                .unwrap_err()
+                .contains("comes from a fork"));
+        }
+        assert!(open("bitbucket", "acme/other", false)
+            .unwrap_err()
+            .contains("no Bitbucket remote for acme/other"));
+        service.cwd = "remote://machine/work/app".into();
+        assert!(open_in(&service, "bitbucket", "acme/app", false)
+            .unwrap_err()
+            .contains("another machine"));
+    }
+
+    #[test]
+    fn bitbucket_notifications_baseline_and_then_emit_new_prs() {
+        let mut tracker = NotificationTracker::default();
+        let mut first = item(1, "bitbucket");
+        first.kind = "pr".into();
+        let mut second = first.clone();
+        second.number = 2;
+        second.id = "2".into();
+        assert!(tracker
+            .observe(&snapshot(vec![first.clone()]), "scope".into())
+            .is_empty());
+        assert_eq!(
+            tracker
+                .observe(&snapshot(vec![first, second]), "scope".into())
+                .len(),
+            1
+        );
     }
 
     #[test]

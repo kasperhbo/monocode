@@ -753,6 +753,7 @@ impl Shell {
                 Err(error) => return request.reply(Err(error)),
             };
         let method = request.method.clone();
+        let store = self.store.clone();
         let work = cx.background_executor().spawn(async move {
             let cwd = PathBuf::from(cwd);
             let worktree = params["worktreePath"].as_str();
@@ -768,7 +769,10 @@ impl Shell {
                     &project::resolve_root(&cwd, worktree)?,
                     params["query"].as_str().unwrap_or_default(),
                 ),
-                "project.git" => project::git(&project::resolve_root(&cwd, worktree)?),
+                "project.git" => {
+                    let data_dir = locked(&store)?.data_dir().map(Path::to_path_buf);
+                    project::git(&project::resolve_root(&cwd, worktree)?, data_dir.as_deref())
+                }
                 _ => Err("Unsupported mobile operation".into()),
             }
         });
@@ -802,11 +806,15 @@ impl Shell {
                 let chosen = cx
                     .try_global::<crate::settings::Preferences>()
                     .and_then(|p| p.background_text_model());
+                let store = self.store.clone();
                 cx.background_executor()
                     .spawn(async move {
                         let cwd = PathBuf::from(cwd);
                         let outcome = project::resolve_root(&cwd, params["worktreePath"].as_str())
-                            .and_then(|root| project::git_action(&root, &params, chosen));
+                            .and_then(|root| {
+                                let data_dir = locked(&store)?.data_dir().map(Path::to_path_buf);
+                                project::git_action(&root, &params, chosen, data_dir.as_deref())
+                            });
                         if let Ok(mut slot) = slot.lock() {
                             *slot = Some(outcome);
                         }
