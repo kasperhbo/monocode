@@ -1205,7 +1205,7 @@ fn git_cmd_for_args(args: &[&str]) -> Command {
     git_cmd_for_args_with_path(args, shell::gui_search_path)
 }
 
-fn git_checked(root: &Path, args: &[&str]) -> Result<(), String> {
+pub(crate) fn git_checked(root: &Path, args: &[&str]) -> Result<(), String> {
     let mut cmd = git_cmd_for_args(args);
     let output = cmd
         .arg("--no-pager")

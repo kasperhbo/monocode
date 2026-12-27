@@ -196,6 +196,8 @@ pub struct Details {
     pub author_avatar_url: String,
     pub base_ref_name: String,
     pub head_ref_name: String,
+    /// The source branch is in another repository than the pull request.
+    pub fork: bool,
     pub review_decision: String,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -914,6 +916,56 @@ impl Service {
             )?),
         }
     }
+    /// The path of a working copy on a pull request's source branch.
+    pub fn pull_request_worktree(&self, item: &Item, details: &Details) -> Result<String, String> {
+        let project = self.project(item);
+        let label = provider_label(&item.provider);
+        // A fork gets a branch of its own: it often calls its branch `main`.
+        let fork_branch = format!("pr-{}", item.number);
+        let (source, branch) = match (details.fork, item.provider.as_str()) {
+            (false, _) => (
+                format!("refs/heads/{}", details.head_ref_name),
+                &details.head_ref_name,
+            ),
+            (true, "github") => (format!("refs/pull/{}/head", item.number), &fork_branch),
+            (true, "gitlab") => (
+                format!("refs/merge-requests/{}/head", item.number),
+                &fork_branch,
+            ),
+            _ => {
+                return Err(format!(
+                    "This pull request comes from a fork, and {label} does not offer its code through {}. Check out the fork's branch yourself and start a session there.",
+                    item.repo
+                ))
+            }
+        };
+        let site = match item.provider.as_str() {
+            "gitlab" | "azuredevops" => self.status(&item.provider)?.url,
+            _ => String::new(),
+        };
+        let repo = |url: &str| match item.provider.as_str() {
+            "bitbucket" => bitbucket::repo_from_remote(url),
+            "gitlab" => gitlab::project_from_remote(url, &site),
+            "azuredevops" => azure_devops::project_repo_from_remote(url, &site),
+            // Not an exact host: SSH aliases like github.com-work are common.
+            _ => gitlab::remote_authority_path(url)
+                .filter(|(host, _)| host.contains("github"))
+                .map(|(_, path)| path.trim_matches('/').trim_end_matches(".git").to_owned()),
+        };
+        let config = crate::git::git(project, &["config", "--list"])?;
+        let (remote, _) = config
+            .lines()
+            .filter_map(|line| line.strip_prefix("remote.")?.split_once(".url="))
+            .find(|(_, url)| repo(url).is_some_and(|repo| repo.eq_ignore_ascii_case(&item.repo)))
+            .ok_or_else(|| {
+                format!(
+                    "{} has no {label} remote for {}.",
+                    project.display(),
+                    item.repo
+                )
+            })?;
+        crate::git::pull_request_worktree(project, remote, &source, branch)
+    }
     fn project<'a>(&'a self, item: &'a Item) -> &'a Path {
         if item.project_path.is_empty() {
             &self.cwd
@@ -1247,6 +1299,129 @@ mod notification_tests {
         state.save(&store).unwrap();
         assert_eq!(ViewState::load(&store).source, "bitbucket");
     }
+    #[test]
+    fn details_say_when_a_pull_request_comes_from_a_fork() {
+        use serde_json::json;
+        let github = |cross: bool| {
+            let json = json!({ "headRefName": "main", "isCrossRepository": cross });
+            let details = github::parse_github_work_item_details(&json.to_string());
+            convert::<_, Details>(details.unwrap()).unwrap().fork
+        };
+        assert!(github(true) && !github(false));
+
+        let gitlab = |source: Option<i64>| {
+            let value = json!({ "source_project_id": source, "target_project_id": 5 });
+            gitlab::parse_work_item_details(&value, "pr").unwrap().fork
+        };
+        assert!(gitlab(Some(6)) && gitlab(None) && !gitlab(Some(5)));
+
+        let azure = |value| azure_devops::parse_pr_details(&value).unwrap().fork;
+        assert!(azure(
+            json!({ "forkSource": { "name": "refs/heads/main" } })
+        ));
+        assert!(!azure(json!({ "sourceRefName": "refs/heads/topic" })));
+
+        let bitbucket = |repository: Option<&str>| {
+            let value = json!({
+                "source": { "repository": repository.map(|name| json!({ "full_name": name })) },
+                "destination": { "repository": { "full_name": "acme/app" } }
+            });
+            bitbucket::parse_work_item_details(&value).unwrap().fork
+        };
+        assert!(bitbucket(Some("me/app")));
+        assert!(bitbucket(None), "the fork was deleted");
+        assert!(!bitbucket(Some("acme/app")));
+    }
+
+    #[test]
+    fn a_pull_request_opens_from_its_own_repository_and_never_guesses_a_fork() {
+        let temp = tempfile::tempdir().unwrap();
+        let git = |cwd: &Path, args: &[&str]| crate::git::git(cwd, args).unwrap();
+        let project = temp.path().join("project");
+        git(temp.path(), &["init", "--bare", "remote.git"]);
+        git(temp.path(), &["init", "-b", "main", "project"]);
+        for (key, value) in [
+            ("user.name", "Native test"),
+            ("user.email", "native@example.invalid"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&project, &["config", key, value]);
+        }
+        git(&project, &["commit", "--allow-empty", "-m", "Base"]);
+        // The user's own fork is `origin`, and the pull request is upstream's.
+        // Every address leads to the local repository.
+        let local = temp
+            .path()
+            .join("remote.git")
+            .to_string_lossy()
+            .into_owned();
+        for (name, url) in [
+            ("origin", "https://github.com/me/app.git"),
+            ("bitbucket", "git@bitbucket.org:acme/app.git"),
+            ("gitlab", "https://gitlab.com/acme/app.git"),
+            ("azure", "git@ssh.dev.azure.com:v3/org/acme/app"),
+            ("upstream", "git@github.com-work:Acme/app.git"),
+        ] {
+            git(&project, &["remote", "add", name, url]);
+            if name != "origin" {
+                git(
+                    &project,
+                    &["config", "--add", &format!("url.{local}.insteadOf"), url],
+                );
+            }
+        }
+        for source in ["heads/topic", "pull/7/head", "merge-requests/7/head"] {
+            git(
+                &project,
+                &["push", "upstream", &format!("main:refs/{source}")],
+            );
+        }
+
+        let azure = r#"{"url":"https://dev.azure.com/org","token":"unused"}"#;
+        std::fs::write(temp.path().join("azure-devops-config.json"), azure).unwrap();
+        let mut service = Service {
+            data_dir: temp.path().into(),
+            cwd: project.clone(),
+        };
+        let open_in = |service: &Service, provider: &str, repo: &str, fork: bool| {
+            let mut item = item(7, provider);
+            item.repo = repo.into();
+            let details = Details {
+                head_ref_name: "topic".into(),
+                fork,
+                ..Details::default()
+            };
+            service.pull_request_worktree(&item, &details)
+        };
+        let open = |provider: &str, repo, fork| open_in(&service, provider, repo, fork);
+        let branch = |path: &str| {
+            crate::git::snapshot(Path::new(path))
+                .unwrap()
+                .current
+                .unwrap()
+        };
+        for provider in ["bitbucket", "github", "gitlab", "azuredevops"] {
+            let path = open(provider, "acme/app", false).unwrap();
+            assert_eq!(branch(&path), "topic", "{provider}");
+        }
+        for provider in ["github", "gitlab"] {
+            let path = open(provider, "acme/app", true).unwrap();
+            assert_eq!(branch(&path), "pr-7", "{provider}");
+        }
+        for provider in ["bitbucket", "azuredevops"] {
+            assert!(open(provider, "acme/app", true)
+                .unwrap_err()
+                .contains("comes from a fork"));
+        }
+        assert!(open("bitbucket", "acme/other", false)
+            .unwrap_err()
+            .contains("no Bitbucket remote for acme/other"));
+        service.cwd = "remote://machine/work/app".into();
+        assert!(open_in(&service, "bitbucket", "acme/app", false)
+            .unwrap_err()
+            .contains("another machine"));
+    }
+
     #[test]
     fn bitbucket_notifications_baseline_and_then_emit_new_prs() {
         let mut tracker = NotificationTracker::default();

@@ -1027,24 +1027,37 @@ impl Inbox {
                             .flex_wrap()
                             .items_center()
                             .gap(px(8.))
-                            .when(!is_pr, |d| {
-                                d.child(
-                                    action("inbox-send-agent", "Open in new session")
-                                        .px(px(12.))
-                                        .bg(content(1.))
-                                        .text_color(shell_fill())
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .when(self.detail_loading || self.details.is_none(), |d| {
-                                            d.opacity(0.4)
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if !this.detail_loading && this.details.is_some() {
-                                                this.start(cx);
-                                            }
-                                        })),
+                            .when(is_pr, |d| d.child(self.pr_actions(&item, cx)))
+                            .child(
+                                action(
+                                    "inbox-send-agent",
+                                    if self.starting {
+                                        "Opening…"
+                                    } else {
+                                        "Open in new session"
+                                    },
                                 )
-                            })
-                            .when(!is_pr && item.project_path.is_empty(), |d| {
+                                .debug_selector(|| "inbox-send-agent".into())
+                                .px(px(12.))
+                                .map(|d| {
+                                    if is_pr {
+                                        d.border_1().border_color(content(0.15))
+                                    } else {
+                                        d.bg(content(1.))
+                                            .text_color(shell_fill())
+                                            .font_weight(FontWeight::MEDIUM)
+                                    }
+                                })
+                                .when(!self.can_start(), |d| d.opacity(0.4))
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        if this.can_start() {
+                                            this.start(cx);
+                                        }
+                                    },
+                                )),
+                            )
+                            .when(item.project_path.is_empty(), |d| {
                                 d.child(
                                     icon_action(
                                         "inbox-choose-project",
@@ -1064,7 +1077,6 @@ impl Inbox {
                                     )),
                                 )
                             })
-                            .when(is_pr, |d| d.child(self.pr_actions(&item, cx)))
                             .child(self.copy_link_button(&item, cx))
                             .child(
                                 icon_action(
@@ -2214,7 +2226,7 @@ impl Inbox {
                                 if item.project_path.is_empty() { item.project_path = this.start_project.to_string_lossy().into_owned(); }
                                 let evidence = failed.iter().map(|check| format!("{}: {} {}", check.name, check.state, check.url.as_deref().unwrap_or(""))).collect::<Vec<_>>().join("\n");
                                 let prompt = format!("Investigate and repair the failing CI checks for {} {}: {}\n{}\n\n{}\n\nRead the check logs, reproduce the failures, implement the fix, and run relevant checks.", item.repo, item.reference(), item.title, item.url, evidence);
-                                cx.emit(Event::StartSession { item: Box::new(item), prompt });
+                                cx.emit(Event::StartSession { item: Box::new(item), prompt, pull_request: None });
                             }
                         })))))
                     .children(checks.checks.iter().enumerate().map(|(ix, check)| {
@@ -3226,6 +3238,76 @@ mod tests {
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
         cx.refresh().unwrap();
         cx.run_until_parked();
+    }
+    #[gpui::test]
+    fn a_pull_request_opens_in_a_new_session_to_discuss_its_source_branch(cx: &mut TestAppContext) {
+        let started = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+        let inbox = fixture(cx)
+            .update(cx, |fixture, _, _| fixture.inbox.clone())
+            .unwrap();
+        cx.update(|cx| {
+            let started = started.clone();
+            cx.subscribe(&inbox, move |_, event: &Event, _| {
+                if let Event::StartSession {
+                    item,
+                    prompt,
+                    pull_request,
+                } = event
+                {
+                    started.borrow_mut().push((
+                        item.project_path.clone(),
+                        prompt.clone(),
+                        pull_request.as_ref().map(|pr| pr.head_ref_name.clone()),
+                    ));
+                }
+            })
+            .detach();
+        });
+        let window = cx.update(|cx| {
+            cx.open_window(Default::default(), |_, _| inbox.clone())
+                .unwrap()
+        });
+        // GitLab has no merge or draft actions here, but it can start a session.
+        for provider in ["github", "gitlab"] {
+            let click = |cx: &mut TestAppContext| {
+                cx.refresh().unwrap();
+                cx.run_until_parked();
+                let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+                let button = visual.debug_bounds("inbox-send-agent").unwrap();
+                visual.simulate_click(button.center(), gpui::Modifiers::default());
+                visual.run_until_parked();
+            };
+            inbox.update(cx, |inbox, _| {
+                inbox.snapshot.items[0].provider = provider.into();
+                inbox.selected = Some(inbox.snapshot.items[0].key());
+                inbox.details.as_mut().unwrap().head_ref_name = "topic".into();
+                inbox.detail_loading = true;
+            });
+            click(cx);
+            assert!(started.borrow().is_empty(), "the branch is not known yet");
+            inbox.update(cx, |inbox, _| inbox.detail_loading = false);
+            click(cx);
+            click(cx);
+            {
+                let mut started = started.borrow_mut();
+                assert_eq!(started.len(), 1, "a second click opens no second session");
+                let (project, prompt, branch) = started.remove(0);
+                assert_eq!(project, "/private/tmp/inbox-regression");
+                assert!(prompt.starts_with("Help me understand and discuss"));
+                assert_eq!(branch.as_deref(), Some("topic"));
+            }
+            inbox.update(cx, |inbox, cx| inbox.started(cx));
+            assert!(inbox.read_with(cx, |inbox, _| inbox.can_start()));
+        }
+
+        inbox.update(cx, |inbox, cx| {
+            inbox.snapshot.items[0].kind = "issue".into();
+            inbox.selected = Some(inbox.snapshot.items[0].key());
+            inbox.start(cx);
+        });
+        let (_, prompt, branch) = started.borrow_mut().remove(0);
+        assert!(prompt.starts_with("Work on this item"));
+        assert_eq!(branch, None);
     }
     #[test]
     fn a_declined_bitbucket_pull_request_cannot_be_reopened() {

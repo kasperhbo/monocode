@@ -30,7 +30,13 @@ use std::{
 pub(crate) enum Event {
     Close,
     OpenSession(i64),
-    StartSession { item: Box<Item>, prompt: String },
+    StartSession {
+        item: Box<Item>,
+        prompt: String,
+        /// Work on this pull request's source branch, not on what the project
+        /// has checked out.
+        pull_request: Option<Box<Details>>,
+    },
     ItemsChanged(Vec<Item>),
 }
 
@@ -113,6 +119,8 @@ pub(crate) struct Inbox {
     connecting: bool,
     connect_error: Option<String>,
     start_project: PathBuf,
+    /// Until the shell has opened or refused the session asked for.
+    starting: bool,
     project_picker: bool,
     project_anchor: AnchorSlot,
     action_menu: bool,
@@ -326,6 +334,7 @@ impl Inbox {
             connecting: false,
             connect_error: None,
             start_project: cwd,
+            starting: false,
             project_picker: false,
             project_anchor: AnchorSlot::default(),
             action_menu: false,
@@ -862,6 +871,13 @@ impl Inbox {
             .map(|item| PathBuf::from(item.project_path))
             .unwrap_or_else(|| self.start_project.clone())
     }
+    fn can_start(&self) -> bool {
+        !self.detail_loading && self.details.is_some() && !self.starting
+    }
+    pub(crate) fn started(&mut self, cx: &mut Context<Self>) {
+        self.starting = false;
+        cx.notify();
+    }
     fn start(&mut self, cx: &mut Context<Self>) {
         if let Some(mut item) = self.item() {
             if item.project_path.is_empty() {
@@ -874,11 +890,15 @@ impl Inbox {
                 .map(|(c, _)| format!("{}: {}", c.author, c.body))
                 .collect::<Vec<_>>()
                 .join("\n\n");
-            let prompt = item.prompt(&format!("{body}\n\n{discussion}"), false);
+            let is_pr = item.kind == "pr";
+            let prompt = item.prompt(&format!("{body}\n\n{discussion}"), is_pr);
+            self.starting = true;
             cx.emit(Event::StartSession {
                 item: Box::new(item),
                 prompt,
+                pull_request: self.details.clone().filter(|_| is_pr).map(Box::new),
             });
+            cx.notify();
         }
     }
     pub(crate) fn open_connection(&mut self, provider: String, cx: &mut Context<Self>) {

@@ -95,6 +95,7 @@ pub struct BitbucketWorkItemDetails {
     pub author_avatar_url: String,
     pub base_ref_name: String,
     pub head_ref_name: String,
+    pub fork: bool,
     pub review_decision: String,
 }
 
@@ -1226,7 +1227,7 @@ fn parse_pr(row: &Value, repo: &str, attention_for: Option<&str>) -> Option<Bitb
     })
 }
 
-fn parse_work_item_details(value: &Value) -> Result<BitbucketWorkItemDetails, String> {
+pub(super) fn parse_work_item_details(value: &Value) -> Result<BitbucketWorkItemDetails, String> {
     if !value.is_object() {
         return Err("Bitbucket did not return that item".into());
     }
@@ -1238,6 +1239,7 @@ fn parse_work_item_details(value: &Value) -> Result<BitbucketWorkItemDetails, St
             .unwrap_or_default()
             .to_string()
     };
+    let source = value.pointer("/source/repository/full_name");
     Ok(BitbucketWorkItemDetails {
         body: value
             .get("description")
@@ -1248,6 +1250,8 @@ fn parse_work_item_details(value: &Value) -> Result<BitbucketWorkItemDetails, St
         author_avatar_url: author.map(|a| a.avatar_url).unwrap_or_default(),
         base_ref_name: branch("destination"),
         head_ref_name: branch("source"),
+        // A deleted fork has no source repository.
+        fork: source.is_none() || source != value.pointer("/destination/repository/full_name"),
         review_decision: review_decision(value),
     })
 }

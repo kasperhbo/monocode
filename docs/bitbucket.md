@@ -16,6 +16,13 @@ the same way as GitLab and ADO. Select the Bitbucket source in Inbox to browse
 pull requests, read descriptions, comments and diffs, post comments,
 ask about an item, or start work in a local project.
 
+**Open in new session** on a pull request starts a session to discuss it, on its
+source branch: in the working copy that has the branch checked out, or else in a
+new worktree. An existing branch is brought up to date only when that keeps all
+your commits. Pull requests from a fork cannot be opened this way, because
+Bitbucket does not offer their code through the target repository. Neither can
+those in projects opened over SSH.
+
 The **Builds** tab on a pull request lists the builds Bitbucket reports for its
 head commit: Pipelines and third-party builds such as SonarCloud. It is called
 Builds rather than Checks because Bitbucket's own merge checks (such as "no

@@ -64,6 +64,7 @@ pub struct GitlabWorkItemDetails {
     pub author_avatar_url: String,
     pub base_ref_name: String,
     pub head_ref_name: String,
+    pub fork: bool,
     pub review_decision: String,
 }
 
@@ -463,7 +464,10 @@ fn validate_repo(repo: &str) -> Result<String, String> {
     }
 }
 
-fn parse_work_item_details(value: &Value, kind: &str) -> Result<GitlabWorkItemDetails, String> {
+pub(super) fn parse_work_item_details(
+    value: &Value,
+    kind: &str,
+) -> Result<GitlabWorkItemDetails, String> {
     if !value.is_object() {
         return Err("GitLab did not return that item".into());
     }
@@ -487,6 +491,7 @@ fn parse_work_item_details(value: &Value, kind: &str) -> Result<GitlabWorkItemDe
         } else {
             String::new()
         },
+        fork: value.get("source_project_id") != value.get("target_project_id"),
         review_decision: String::new(),
     })
 }
@@ -931,7 +936,7 @@ fn gitlab_repo_for(root: &Path, gitlab_url: &str) -> Result<String, String> {
         .ok_or_else(|| "No GitLab remote matches the configured host".to_string())
 }
 
-fn project_from_remote(remote: &str, gitlab_url: &str) -> Option<String> {
+pub(super) fn project_from_remote(remote: &str, gitlab_url: &str) -> Option<String> {
     let configured = configured_remote(gitlab_url)?;
     let (authority, mut path) = remote_authority_path(remote)?;
     if host_without_port(&authority) != host_without_port(&configured.authority) {
@@ -966,7 +971,7 @@ fn configured_remote(url: &str) -> Option<ConfiguredRemote> {
     })
 }
 
-fn remote_authority_path(remote: &str) -> Option<(String, String)> {
+pub(super) fn remote_authority_path(remote: &str) -> Option<(String, String)> {
     let remote = remote.trim();
     if let Some((_, rest)) = remote.split_once("://") {
         let (authority, path) = rest.split_once('/')?;

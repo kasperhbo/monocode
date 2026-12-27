@@ -294,8 +294,17 @@ impl Shell {
                 |this, _, event: &inbox::Event, window, cx| match event {
                     inbox::Event::Close => this.close_app_view(window, cx),
                     inbox::Event::OpenSession(id) => this.open(*id, window, cx),
-                    inbox::Event::StartSession { item, prompt } => {
-                        this.start_inbox_session(item.as_ref().clone(), prompt.clone(), cx);
+                    inbox::Event::StartSession {
+                        item,
+                        prompt,
+                        pull_request,
+                    } => {
+                        this.start_inbox_session(
+                            item.as_ref().clone(),
+                            prompt.clone(),
+                            pull_request.clone(),
+                            cx,
+                        );
                     }
                     inbox::Event::ItemsChanged(items) => {
                         this.inbox_automation_events(items.clone(), cx)
@@ -457,6 +466,7 @@ impl Shell {
         &mut self,
         item: monocode_core::inbox::Item,
         prompt: String,
+        pull_request: Option<Box<monocode_core::inbox::Details>>,
         cx: &mut Context<Self>,
     ) {
         let cwd = if item.project_path.is_empty() {
@@ -485,20 +495,17 @@ impl Shell {
         self.navigation_revision += 1;
         let revision = self.navigation_revision;
         let work = cx.background_executor().spawn(async move {
-            if !std::path::Path::new(&cwd).is_dir() {
-                return Err("Choose a project folder before starting work on this item".into());
-            }
-            let store = locked(&store)?;
-            let mut summary = store.create(kind.id(), &cwd)?;
-            summary.title = format!("{} · {}", item.reference(), item.title);
-            summary.work_item = Some(item.work_item());
-            store.title(summary.id, &summary.title)?;
-            store.set_work_item(summary.id, summary.work_item.as_ref())?;
-            store.save_agent_settings(summary.id, &settings)?;
-            Ok::<_, String>((summary, settings, prompt))
+            let details = pull_request.as_deref();
+            create_inbox_session(&store, kind.id(), &cwd, &item, details, settings)
+                .map(|(summary, settings)| (summary, settings, prompt))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(inbox) = &this.inbox {
+                    inbox.update(cx, |inbox, cx| inbox.started(cx));
+                }
+            });
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok((summary, settings, prompt)) => {
                     let id = summary.id;
@@ -517,5 +524,143 @@ impl Shell {
             });
         })
         .detach();
+    }
+}
+
+/// The session for an Inbox item, on the source branch of `pull_request`.
+fn create_inbox_session(
+    store: &Database,
+    provider: &str,
+    cwd: &str,
+    item: &monocode_core::inbox::Item,
+    pull_request: Option<&monocode_core::inbox::Details>,
+    mut settings: monocode_core::agent::Settings,
+) -> Result<(Session, monocode_core::agent::Settings), String> {
+    if let Some(details) = pull_request {
+        let data_dir = locked(store)?.data_dir().map(Into::into);
+        let service = monocode_core::inbox::Service {
+            data_dir: data_dir.unwrap_or_default(),
+            cwd: cwd.into(),
+        };
+        let path = service.pull_request_worktree(item, details)?;
+        let same = std::fs::canonicalize(&path).ok() == std::fs::canonicalize(cwd).ok();
+        settings.worktree_cwd = (!same).then_some(path);
+    }
+    if !std::path::Path::new(cwd).is_dir() {
+        return Err("Choose a project folder before starting work on this item".into());
+    }
+    let store = locked(store)?;
+    let mut summary = store.create(provider, cwd)?;
+    summary.title = format!("{} · {}", item.reference(), item.title);
+    summary.work_item = Some(item.work_item());
+    store.title(summary.id, &summary.title)?;
+    store.set_work_item(summary.id, summary.work_item.as_ref())?;
+    store.save_agent_settings(summary.id, &settings)?;
+    Ok((summary, settings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use monocode_core::inbox::{Details, Item};
+    use std::path::Path;
+
+    #[gpui::test]
+    fn a_pull_request_session_runs_on_the_source_branch_or_is_not_created(cx: &mut TestAppContext) {
+        let root = std::env::temp_dir().join(format!(
+            "monocode-pull-request-session-{}",
+            monocode_core::mono::new_id(),
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .unwrap();
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{error}");
+        };
+        let project = root.join("project");
+        git(&root, &["init", "--bare", "remote.git"]);
+        git(&root, &["init", "-b", "here", "project"]);
+        for (key, value) in [
+            ("user.name", "Test"),
+            ("user.email", "test@example.invalid"),
+            ("commit.gpgsign", "false"),
+        ] {
+            git(&project, &["config", key, value]);
+        }
+        git(&project, &["commit", "--allow-empty", "-m", "Base"]);
+        // The address leads to the local repository.
+        let url = "https://bitbucket.org/acme/app.git";
+        let rewrite = format!("url.{}.insteadOf", root.join("remote.git").display());
+        git(&project, &["config", &rewrite, url]);
+        git(&project, &["remote", "add", "origin", url]);
+        git(&project, &["push", "origin", "here", "here:topic"]);
+
+        let (window, _, _) = crate::shell::tests::window(cx);
+        let store = window
+            .read_with(cx, |shell, _| shell.store.clone())
+            .unwrap();
+        let sessions = || locked(&store).unwrap().sessions().unwrap().len();
+        let before = sessions();
+        let cwd = project.to_string_lossy().into_owned();
+        let item = Item {
+            provider: "bitbucket".into(),
+            kind: "pr".into(),
+            number: 7,
+            repo: "acme/app".into(),
+            project_path: cwd.clone(),
+            ..Default::default()
+        };
+        let details = |branch: &str, fork: bool| Details {
+            head_ref_name: branch.into(),
+            fork,
+            ..Default::default()
+        };
+
+        for (branch, fork, message) in [
+            ("topic", true, "comes from a fork"),
+            ("gone", false, "Could not fetch"),
+        ] {
+            window
+                .update(cx, |shell, _, cx| {
+                    shell.error = None;
+                    let details = Some(Box::new(details(branch, fork)));
+                    shell.start_inbox_session(item.clone(), "Discuss".into(), details, cx);
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let error = window
+                .read_with(cx, |shell, _| shell.error.clone())
+                .unwrap();
+            assert!(error.unwrap().contains(message));
+            assert_eq!(sessions(), before, "no half-created session");
+        }
+
+        // Created directly: submitting would start a real provider.
+        let create = |branch: &str| {
+            let details = details(branch, false);
+            let settings = Default::default();
+            let (session, settings) =
+                create_inbox_session(&store, "claude", &cwd, &item, Some(&details), settings)
+                    .unwrap();
+            let saved = locked(&store).unwrap().agent_settings(session.id).unwrap();
+            assert_eq!(saved.unwrap().worktree_cwd, settings.worktree_cwd);
+            assert_eq!(session.cwd, cwd);
+            settings.worktree_cwd
+        };
+        let topic = create("topic").unwrap();
+        assert_eq!(
+            monocode_core::git::snapshot(Path::new(&topic))
+                .unwrap()
+                .current
+                .as_deref(),
+            Some("topic")
+        );
+        assert_eq!(create("here"), None, "the project has it checked out");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -73,6 +73,7 @@ pub struct AzureDevOpsWorkItemDetails {
     pub author_avatar_url: String,
     pub base_ref_name: String,
     pub head_ref_name: String,
+    pub fork: bool,
     pub review_decision: String,
 }
 
@@ -726,7 +727,7 @@ fn parse_pr(row: &Value, repo: &str, base_url: &str) -> Option<AzureDevOpsWorkIt
     })
 }
 
-fn parse_pr_details(value: &Value) -> Result<AzureDevOpsWorkItemDetails, String> {
+pub(super) fn parse_pr_details(value: &Value) -> Result<AzureDevOpsWorkItemDetails, String> {
     if !value.is_object() {
         return Err("Azure DevOps did not return that pull request".into());
     }
@@ -748,6 +749,7 @@ fn parse_pr_details(value: &Value) -> Result<AzureDevOpsWorkItemDetails, String>
             .unwrap_or_default(),
         base_ref_name: short_ref(&string_field(value, "targetRefName").unwrap_or_default()),
         head_ref_name: short_ref(&string_field(value, "sourceRefName").unwrap_or_default()),
+        fork: value.get("forkSource").is_some_and(|fork| !fork.is_null()),
         review_decision: String::new(),
     })
 }
@@ -877,6 +879,7 @@ fn parse_wit_details(value: &Value) -> Result<AzureDevOpsWorkItemDetails, String
             .unwrap_or_default(),
         base_ref_name: String::new(),
         head_ref_name: String::new(),
+        fork: false,
         review_decision: String::new(),
     })
 }
@@ -1820,7 +1823,7 @@ fn azure_devops_repo_for(root: &Path, organization_url: &str) -> Result<String, 
         .ok_or_else(|| "No Azure DevOps remote matches the configured organization".to_string())
 }
 
-fn project_repo_from_remote(remote: &str, organization_url: &str) -> Option<String> {
+pub(super) fn project_repo_from_remote(remote: &str, organization_url: &str) -> Option<String> {
     let expected = canonical_org_key(organization_url)?;
     let (org_key, project, repo) = parse_azure_remote(remote)?;
     if org_key.to_ascii_lowercase() != expected {
