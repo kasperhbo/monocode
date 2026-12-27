@@ -1056,6 +1056,7 @@ mod tests {
         let kept = || std::fs::read_to_string(&secret).unwrap() == "mine";
         std::fs::write(project.join(".git/info/exclude"), "local.env\n").unwrap();
         std::fs::write(&secret, "mine").unwrap();
+        git(&project, &["check-ignore", "local.env"]).unwrap();
         git(&project, &["branch", "old", "origin/main"]).unwrap();
         commit(&author, "local.env");
         git(&author, &["push", "origin", "feat/x"]).unwrap();
@@ -1089,6 +1090,7 @@ mod tests {
         let hook = project.join(".git/hooks/post-checkout");
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
         std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        git(&project, &["config", "core.hooksPath", ".git/hooks"]).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
