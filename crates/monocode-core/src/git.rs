@@ -494,16 +494,23 @@ pub fn checkout_lock(path: &Path) -> &'static RwLock<()> {
         .or_insert_with(|| Box::leak(Box::default()))
 }
 /// Bring the checked out branch up to a pull request's commits, only ever
-/// forward. Uncommitted changes in the way refuse it, and are not stashed.
+/// forward. Uncommitted changes and ignored files in the way refuse it.
 fn fast_forward(cwd: &Path, fetched: &str) -> Result<(), String> {
     git(
         cwd,
-        &["merge", "--ff-only", "--no-autostash", "--quiet", fetched],
+        &[
+            "merge",
+            "--ff-only",
+            "--no-autostash",
+            "--no-overwrite-ignore",
+            "--quiet",
+            fetched,
+        ],
     )
     .map(drop)
 }
 /// Check out `branch` in `cwd` itself, with at least a pull request's commits.
-/// Git refuses when this would overwrite uncommitted changes.
+/// Git refuses when this would overwrite uncommitted changes or ignored files.
 pub fn switch_to_pull_request(
     cwd: &Path,
     remote: &str,
@@ -516,26 +523,34 @@ pub fn switch_to_pull_request(
     })?;
     let local = format!("refs/heads/{branch}");
     let is_current = || git(cwd, &["symbolic-ref", "HEAD"]).is_ok_and(|head| head.trim() == local);
-    // A failing post-checkout hook fails the command after the switch is done.
-    let switch = |args: &[&str]| match git(cwd, args) {
-        Err(error) if !is_current() => Err(error),
-        _ => Ok(()),
+    // A failing post-checkout hook fails the command after the switch is done,
+    // so the rest still has to happen before that is reported.
+    let switch = |args: &[&str]| {
+        let args = [&["switch", "--no-overwrite-ignore"], args].concat();
+        match git(cwd, &args) {
+            Err(error) if is_current() => Ok(Err(format!(
+                "The project is now on {branch}, but Git reported a problem:\n{error}"
+            ))),
+            result => result.map(|_| Ok(())),
+        }
     };
     if !exists {
-        switch(&["switch", "--no-track", "-c", branch, "--", &fetched])?;
+        let switched = switch(&["--no-track", "-c", branch, "--", &fetched])?;
         track_pull_request(cwd, branch, &fetched);
-        return Ok(());
+        return switched;
     }
     let stay = is_current();
-    if !stay {
-        switch(&["switch", "--", branch])?;
-    }
+    let switched = if stay {
+        Ok(())
+    } else {
+        switch(&["--", branch])?
+    };
     // Also when it was not behind: it can have changed since it was compared.
     let Err(error) = fast_forward(cwd, &fetched) else {
-        return Ok(());
+        return switched;
     };
     if !stay {
-        let _ = git(cwd, &["checkout", "--quiet", "-"]);
+        let _ = git(cwd, &["checkout", "--no-overwrite-ignore", "--quiet", "-"]);
         if is_current() {
             return Err(format!(
                 "{error}\nThe project is now on {branch}, without the pull request's latest commits."
@@ -1032,6 +1047,41 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_request_never_replaces_an_ignored_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let (author, project) = pull_request_repo(temp.path());
+        let switch = || switch_to_pull_request(&project, "origin", "refs/heads/feat/x", "feat/x");
+        let current = || snapshot(&project).unwrap().current.unwrap();
+        let secret = project.join("local.env");
+        let kept = || std::fs::read_to_string(&secret).unwrap() == "mine";
+        std::fs::write(project.join(".git/info/exclude"), "local.env\n").unwrap();
+        std::fs::write(&secret, "mine").unwrap();
+        git(&project, &["branch", "old", "origin/main"]).unwrap();
+        commit(&author, "local.env");
+        git(&author, &["push", "origin", "feat/x"]).unwrap();
+
+        assert!(switch().is_err(), "a new branch");
+        assert_eq!((current(), kept()), ("main".into(), true));
+
+        git(&project, &["branch", "feat/x", "origin/feat/x"]).unwrap();
+        assert!(switch().is_err(), "a branch that already has the file");
+        assert_eq!((current(), kept()), ("main".into(), true));
+
+        git(&project, &["branch", "-f", "feat/x", "old"]).unwrap();
+        assert!(switch().is_err(), "a branch that is behind");
+        assert_eq!((current(), kept()), ("main".into(), true));
+
+        git(&project, &["switch", "feat/x"]).unwrap();
+        assert!(switch().is_err(), "the checked out branch");
+        assert!(open_feature(&project).is_err(), "its working copy");
+        assert_eq!((current(), kept()), ("feat/x".into(), true));
+
+        std::fs::remove_file(&secret).unwrap();
+        switch().unwrap();
+        assert_eq!(head(&project), head(&author));
+    }
+
+    #[test]
     fn switching_to_a_pull_request_knows_where_it_is() {
         let temp = tempfile::tempdir().unwrap();
         let (author, project) = pull_request_repo(temp.path());
@@ -1045,7 +1095,7 @@ mod tests {
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         assert!(git(&project, &["switch", "-c", "probe"]).is_err());
-        switch().unwrap();
+        assert!(switch().unwrap_err().contains("now on feat/x, but"));
         assert_eq!(head(&project), head(&author));
         let upstream = ["rev-parse", "--abbrev-ref", "feat/x@{upstream}"];
         assert_eq!(git(&project, &upstream).unwrap().trim(), "origin/feat/x");
